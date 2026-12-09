@@ -421,8 +421,8 @@ That includes `transcriptionModels` (a list of `"mistral"`, `"google"` and
 `"microsoft"`; an older `transcriptionProvider` value is read once and
 converted), `primaryModel` (one of the checked models, or `""` for none),
 `mergeModel` (a provider-prefixed chat model, or `""` for none),
-`microsoftEndpoint`, `microsoftDeployment`, `dictionaryPath`, `localFallback`, and the
-provider-prefixed `summaryModel`. The API keys are stored separately
+`microsoftEndpoint`, `microsoftDeployment`, `dictionaryPath`, `localFallback`,
+and the provider-prefixed `summaryModel`. The API keys are stored separately
 (encrypted, as `key.enc` for Mistral, `google-key.enc` for Google and
 `microsoft-key.enc` for Microsoft) in the same directory and are not part of
 this file.

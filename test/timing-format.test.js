@@ -102,6 +102,14 @@ describe("describeTiming", () => {
     ]);
   });
 
+  it("shows the wait for the cloud models when the local text was typed", () => {
+    expect(row(describeTiming(base()), "wait for cloud models")).toBeUndefined();
+
+    const view = describeTiming(base({ cloudWaitMs: 1400 }));
+
+    expect(row(view, "wait for cloud models").value).toBe("1.40 s");
+  });
+
   it("shows the summary step only for a dictation with a summary", () => {
     expect(row(describeTiming(base()), "summary")).toBeUndefined();
 

@@ -21,7 +21,7 @@ const { normalizeEndpoint } = require("../shared/microsoft.js");
 const { KEYS } = require("../shared/keys.js");
 const { createTimingHistory } = require("./timingHistory.js");
 const { createRecordings } = require("./recordings.js");
-const { createLocalAsr: defaultCreateLocalAsr } = require("./localAsr.js");
+const { createLocalAsr } = require("./localAsr.js");
 const { transcribe: localTranscribe } = require("../shared/local-transcriber.js");
 const { describeTiming } = require("../shared/timing-format.js");
 const { TEMPLATE, createDictionaryStore, describeDictionaryFile } = require("../shared/dictionary.js");
@@ -56,7 +56,6 @@ function boot({
   dialog = null,
   shell = null,
   env = process.env,
-  createLocalAsr = defaultCreateLocalAsr,
 }) {
   // The pause nut-js makes before each key press and release (the default is
   // 300 ms). Text does not go through it; see typeBlock.
@@ -203,6 +202,7 @@ function boot({
       dir: path.join(userData, "local-model"),
       onStatus: (status) => {
         if (status.state === "installing") downloaded = true;
+        if (status.state === "off") downloaded = false;
         if (status.state === "ready" && downloaded) {
           downloaded = false;
           notify("VoiceTyper", "The local model is installed and ready");

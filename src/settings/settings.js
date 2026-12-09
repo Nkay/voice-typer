@@ -168,13 +168,13 @@ function showLocalStatus(status) {
   const line = document.getElementById("localStatus");
   const texts = {
     off: "",
-    installing: `Downloading the local model… ${Math.round(((status && status.progress) || 0) * 100)} %`,
+    installing: `Downloading the local model… ${Math.round((status.progress || 0) * 100)} %`,
     starting: "Starting the local model…",
     ready: "The local model is ready.",
-    failed: `The local model does not work: ${status && status.error}`,
+    failed: `The local model does not work: ${status.error}`,
   };
-  line.textContent = texts[status && status.state] || "";
-  line.classList.toggle("error", Boolean(status && status.state === "failed"));
+  line.textContent = texts[status.state] || "";
+  line.classList.toggle("error", status.state === "failed");
 }
 
 function setStatus(text, isError) {

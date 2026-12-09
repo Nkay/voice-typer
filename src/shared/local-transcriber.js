@@ -18,7 +18,7 @@ async function transcribe(wavBytes, opts = {}) {
   const form = new FormData();
   form.append("file", new Blob([wavBytes], { type: "audio/wav" }), "audio.wav");
   form.append("response_format", "json");
-  form.append("language", language && language !== "auto" ? language : "auto");
+  form.append("language", language);
   let res;
   try {
     res = await fetchWithTimeout(
@@ -27,7 +27,7 @@ async function transcribe(wavBytes, opts = {}) {
       { fetchImpl, timeoutMs }
     );
   } catch (err) {
-    throw new LocalError(err && err.name === "AbortError" ? "TIMEOUT" : "NETWORK", `Local model: ${err.message}`);
+    throw new LocalError(err.name === "AbortError" ? "TIMEOUT" : "NETWORK", `Local model: ${err.message}`);
   }
   if (!res.ok) throw new LocalError("HTTP", `Local model: HTTP ${res.status}`);
 
@@ -37,9 +37,8 @@ async function transcribe(wavBytes, opts = {}) {
   } catch {
     throw new LocalError("BAD_RESPONSE", "Malformed response from the local model");
   }
-  if (data && typeof data.text === "string") return data.text.trim();
-  const segments = Array.isArray(data && data.segments) ? data.segments : [];
-  return segments.map((s) => (s && typeof s.text === "string" ? s.text.trim() : "")).filter(Boolean).join(" ");
+  if (!data || typeof data.text !== "string") throw new LocalError("BAD_RESPONSE", "The local model sent no text");
+  return data.text.trim();
 }
 
-module.exports = { transcribe, LocalError };
+module.exports = { transcribe };

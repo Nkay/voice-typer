@@ -20,9 +20,19 @@ describe("local transcriber", () => {
     expect(calls[0].opts.body.get("file")).toBeInstanceOf(Blob);
   });
 
-  it("joins the segments when the answer has no text field", async () => {
-    const fetchImpl = async () => json({ segments: [{ text: " One." }, { text: "Two. " }] });
-    expect(await transcribe(new Uint8Array(46), { server, fetchImpl })).toBe("One. Two.");
+  it("asks for automatic language detection by default", async () => {
+    let body;
+    const fetchImpl = async (_url, opts) => {
+      body = opts.body;
+      return json({ text: "Hi." });
+    };
+    await transcribe(new Uint8Array(46), { server, fetchImpl });
+    expect(body.get("language")).toBe("auto");
+  });
+
+  it("fails on an answer without text", async () => {
+    const fetchImpl = async () => json({ segments: [] });
+    await expect(transcribe(new Uint8Array(46), { server, fetchImpl })).rejects.toMatchObject({ code: "BAD_RESPONSE" });
   });
 
   it("fails without a running server", async () => {

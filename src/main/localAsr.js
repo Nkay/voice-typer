@@ -3,6 +3,7 @@ const fs = require("fs");
 const net = require("net");
 const os = require("os");
 const path = require("path");
+const { pipeline } = require("stream/promises");
 const { spawn: defaultSpawn } = require("child_process");
 
 // The local fallback model: Cohere Transcribe 2 Nano (Apache 2.0), quantized
@@ -42,7 +43,7 @@ function freePort() {
 }
 
 // Windows 10 and later have bsdtar, which also reads zip files.
-function extractZip(zipPath, destDir, spawn = defaultSpawn) {
+function extractZip(zipPath, destDir, spawn) {
   const tar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
   return new Promise((resolve, reject) => {
     const child = spawn(tar, ["-xf", zipPath, "-C", destDir], { windowsHide: true, stdio: "ignore" });
@@ -59,18 +60,21 @@ async function download(url, dest, sha256, { fetchImpl, onProgress }) {
   const total = Number(res.headers.get("content-length")) || 0;
   const part = `${dest}.part`;
   const hash = crypto.createHash("sha256");
-  const out = fs.createWriteStream(part);
   let done = 0;
   try {
-    for await (const chunk of res.body) {
-      hash.update(chunk);
-      done += chunk.length;
-      if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
-      if (total) onProgress(done / total);
-    }
-    await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())));
+    await pipeline(
+      res.body,
+      async function* (chunks) {
+        for await (const chunk of chunks) {
+          hash.update(chunk);
+          done += chunk.length;
+          if (total) onProgress(done / total);
+          yield chunk;
+        }
+      },
+      fs.createWriteStream(part)
+    );
   } catch (err) {
-    out.destroy();
     fs.rmSync(part, { force: true });
     throw err;
   }
@@ -103,6 +107,9 @@ function createLocalAsr({
   let child = null;
   let server = null;
   let restarts = 0;
+  // The running download. A switch off and on again waits for it instead of
+  // starting a second one into the same files.
+  let installing = null;
 
   const setStatus = (next) => {
     status = { progress: null, error: null, restarting: false, ...next };
@@ -118,13 +125,12 @@ function createLocalAsr({
     }
   };
 
-  async function install(gen) {
+  async function install() {
     fs.mkdirSync(dir, { recursive: true });
     // The runtime is small; the model is about 95 % of the download.
     const progress = (base, share) => (p) => {
-      if (gen === generation) setStatus({ state: "installing", progress: base + p * share });
+      if (enabled) setStatus({ state: "installing", progress: base + p * share });
     };
-    setStatus({ state: "installing", progress: 0 });
     if (!fs.existsSync(exePath)) {
       const zip = path.join(dir, "crispasr.zip");
       await download(runtime.url, zip, runtime.sha256, { fetchImpl, onProgress: progress(0, 0.05) });
@@ -144,6 +150,7 @@ function createLocalAsr({
   async function launch(gen) {
     setStatus({ state: "starting" });
     const port = await getFreePort();
+    if (gen !== generation) return;
     const apiKey = crypto.randomBytes(24).toString("hex");
     const args = ["--server", "-m", modelPath, "--host", "127.0.0.1", "--port", String(port), "-t", String(threads),
       "-l", "auto", "--transcript-mode", "clean"];
@@ -174,7 +181,7 @@ function createLocalAsr({
     const deadline = Date.now() + READY_TIMEOUT_MS;
     while (!exited && gen === generation) {
       try {
-        const res = await fetchImpl(`${url}/health`);
+        const res = await fetchImpl(`${url}/health`, { signal: AbortSignal.timeout(1000) });
         if (res.ok) break;
       } catch {
         // Not listening yet.
@@ -188,7 +195,6 @@ function createLocalAsr({
     }
     if (exited || gen !== generation) return;
     server = { url, apiKey };
-    restarts = 0;
     setStatus({ state: "ready" });
   }
 
@@ -207,7 +213,11 @@ function createLocalAsr({
 
   async function run(gen) {
     try {
-      if (!installed()) await install(gen);
+      if (!installed()) {
+        setStatus({ state: "installing", progress: 0 });
+        installing = installing || install().finally(() => (installing = null));
+        await installing;
+      }
       if (gen !== generation) return;
       await launch(gen);
     } catch (err) {
@@ -244,8 +254,7 @@ function createLocalAsr({
     },
     server: () => server,
     status: () => status,
-    paths: { exePath, modelPath },
   };
 }
 
-module.exports = { createLocalAsr, RUNTIME, MODEL, download };
+module.exports = { createLocalAsr };

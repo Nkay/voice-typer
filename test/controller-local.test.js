@@ -48,6 +48,7 @@ function harness(overrides = {}) {
   const sessions = [];
   const typed = [];
   const waits = [];
+  const notifications = [];
   const history = createTimingHistory({
     filePath: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "voicetyper-cl-")), "timings.json"),
   });
@@ -72,9 +73,15 @@ function harness(overrides = {}) {
     microsoftTranscribe: () => new Promise(() => {}),
     summarize: async () => "sum",
     googleSummarize: async () => "google-summary",
-    openMicrosoftStream: () => {
+    openMicrosoftStream: (opts) => {
       const finished = deferred();
-      const session = { append() {}, cancel() {}, finish: () => finished.promise, fail: finished.reject };
+      const session = {
+        append() {},
+        cancel() {},
+        finish: () => finished.promise,
+        fail: finished.reject,
+        delta: (text) => opts.onDelta(text),
+      };
       sessions.push(session);
       return session;
     },
@@ -91,7 +98,7 @@ function harness(overrides = {}) {
     getGoogleApiKey: () => "google-key",
     getMicrosoftApiKey: () => "ms-key",
     getConfig: () => config,
-    notify: () => {},
+    notify: (_title, body) => notifications.push(body),
     copyToClipboard: () => {},
     history,
     wait: (ms) => {
@@ -115,7 +122,24 @@ function harness(overrides = {}) {
   };
   const models = () => Object.fromEntries(history.list()[0].models.map((m) => [m.label, m]));
 
-  return { history, mistral, google, local, localCalls, sessions, typed, waits, advance, dictate, models };
+  const fireWav = (ms) => wavCb(wavOfMs(ms), recorder.starts.at(-1).id);
+
+  return {
+    hotkey,
+    history,
+    mistral,
+    google,
+    local,
+    localCalls,
+    sessions,
+    typed,
+    waits,
+    notifications,
+    advance,
+    dictate,
+    fireWav,
+    models,
+  };
 }
 
 describe("Controller local fallback", () => {
@@ -206,6 +230,22 @@ describe("Controller local fallback", () => {
 
     expect(h.typed).toEqual([]);
     expect(h.models()["Nano (local)"]).toMatchObject({ status: "failed" });
+    expect(h.notifications.at(-1)).toBe("Network error — check your connection");
+  });
+
+  it("types nothing when every cloud model heard nothing", async () => {
+    const h = harness();
+    await h.dictate();
+    h.mistral.resolve("");
+    h.google.resolve("");
+    await flush();
+
+    h.local.resolve("invented text");
+    await flush();
+    h.waits.forEach((w) => w.end());
+    await flush();
+
+    expect(h.typed).toEqual([]);
   });
 
   it("does not ask the local model when the fallback is switched off or not running", async () => {
@@ -230,5 +270,24 @@ describe("Controller local fallback", () => {
 
     expect(h.typed).toEqual(["local text"]);
     expect(h.models()["Nano (local)"]).toMatchObject({ typed: true });
+  });
+
+  it("types only the live text when the session fails after it typed some", async () => {
+    const h = harness({ config: { transcriptionModels: ["microsoft"] } });
+    h.hotkey.emit("record-start");
+    h.advance(1000);
+    h.sessions[0].delta("live text");
+    await flush();
+    h.advance(2000);
+    h.hotkey.emit("record-stop", { mode: "transcript" });
+    h.fireWav(3000);
+    await flush();
+
+    h.local.resolve("local text");
+    h.sessions[0].fail(new Error("socket closed"));
+    await flush();
+
+    expect(h.typed.join("")).toContain("live text");
+    expect(h.typed.join("")).not.toContain("local text");
   });
 });

@@ -28,7 +28,7 @@ function response(buf, status = 200) {
   };
 }
 
-function harness({ files = { [RUNTIME.url]: ZIP, [MODEL.url]: GGUF }, healthy = true } = {}) {
+function harness({ files = { [RUNTIME.url]: ZIP, [MODEL.url]: GGUF }, healthy = true, getFreePort } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "voicetyper-local-"));
   const statuses = [];
   const spawned = [];
@@ -57,23 +57,26 @@ function harness({ files = { [RUNTIME.url]: ZIP, [MODEL.url]: GGUF }, healthy = 
     fs.mkdirSync(path.join(dest, "bin"), { recursive: true });
     fs.writeFileSync(path.join(dest, "bin", "crispasr.exe"), "exe");
   };
+  const waitsDone = [];
   const wait = (ms) => {
     waits.push(ms);
-    return new Promise(() => {});
+    return new Promise((resolve) => waitsDone.push(resolve));
   };
   const asr = createLocalAsr({
     dir,
     fetchImpl,
     spawn,
     unzip,
-    getFreePort: async () => 40123,
+    getFreePort: getFreePort || (async () => 40123),
     wait,
     threads: 6,
     onStatus: (s) => statuses.push(s),
     runtime: RUNTIME,
     model: MODEL,
   });
-  return { asr, dir, statuses, spawned, waits, fetched };
+  const exePath = path.join(dir, `crispasr-${RUNTIME.version}`, RUNTIME.exe);
+  const modelPath = path.join(dir, MODEL.file);
+  return { asr, dir, exePath, modelPath, statuses, spawned, waits, fetched, waitsDone };
 }
 
 describe("local model", () => {
@@ -83,14 +86,14 @@ describe("local model", () => {
     await flush();
 
     expect(h.fetched.slice(0, 2)).toEqual([RUNTIME.url, MODEL.url]);
-    expect(fs.readFileSync(h.asr.paths.modelPath)).toEqual(GGUF);
-    expect(fs.existsSync(h.asr.paths.exePath)).toBe(true);
+    expect(fs.readFileSync(h.modelPath)).toEqual(GGUF);
+    expect(fs.existsSync(h.exePath)).toBe(true);
     expect(fs.readdirSync(h.dir).filter((f) => f.endsWith(".part") || f.endsWith(".zip"))).toEqual([]);
 
     const [{ exe, args, opts }] = h.spawned;
-    expect(exe).toBe(h.asr.paths.exePath);
+    expect(exe).toBe(h.exePath);
     expect(args).toEqual(expect.arrayContaining(["--server", "--host", "127.0.0.1", "--port", "40123", "-t", "6"]));
-    expect(args.join(" ")).toContain(`-m ${h.asr.paths.modelPath}`);
+    expect(args.join(" ")).toContain(`-m ${h.modelPath}`);
     expect(opts.env.CRISPASR_API_KEYS).toMatch(/^[0-9a-f]{48}$/);
     expect(h.asr.server()).toEqual({ url: "http://127.0.0.1:40123", apiKey: opts.env.CRISPASR_API_KEYS });
     expect(h.asr.status().state).toBe("ready");
@@ -116,8 +119,8 @@ describe("local model", () => {
     await flush();
 
     expect(h.asr.status()).toMatchObject({ state: "failed", error: expect.stringContaining("checksum") });
-    expect(fs.existsSync(h.asr.paths.modelPath)).toBe(false);
-    expect(fs.existsSync(`${h.asr.paths.modelPath}.part`)).toBe(false);
+    expect(fs.existsSync(h.modelPath)).toBe(false);
+    expect(fs.existsSync(`${h.modelPath}.part`)).toBe(false);
     expect(h.spawned).toEqual([]);
     expect(h.asr.server()).toBeNull();
   });
@@ -143,6 +146,26 @@ describe("local model", () => {
     expect(h.asr.server()).toBeNull();
     expect(h.asr.status()).toMatchObject({ state: "failed", restarting: true });
     expect(h.waits).toContain(2000);
+
+    h.waitsDone.splice(0).forEach((resolve) => resolve());
+    await flush();
+    expect(h.spawned).toHaveLength(2);
+    expect(h.asr.status().state).toBe("ready");
+  });
+
+  it("gives up after five crashes in a row", async () => {
+    const h = harness();
+    h.asr.enable();
+    await flush();
+    for (let i = 0; i < 6; i++) {
+      h.spawned.at(-1).proc.emit("exit", 3);
+      await flush();
+      h.waitsDone.splice(0).forEach((resolve) => resolve());
+      await flush();
+    }
+
+    expect(h.spawned).toHaveLength(6);
+    expect(h.asr.status()).toMatchObject({ state: "failed", restarting: false });
   });
 
   it("does not start twice when switched on twice", async () => {
@@ -150,6 +173,46 @@ describe("local model", () => {
     h.asr.enable();
     h.asr.enable();
     await flush();
+
+    expect(h.fetched.filter((u) => !u.endsWith("/health"))).toEqual([RUNTIME.url, MODEL.url]);
     expect(h.spawned).toHaveLength(1);
+  });
+
+  it("downloads once and starts once when switched off and on during the download", async () => {
+    const h = harness();
+    h.asr.enable();
+    h.asr.disable();
+    h.asr.enable();
+    await flush();
+
+    expect(h.fetched.filter((u) => !u.endsWith("/health"))).toEqual([RUNTIME.url, MODEL.url]);
+    expect(fs.readFileSync(h.modelPath)).toEqual(GGUF);
+    expect(h.spawned).toHaveLength(1);
+    expect(h.asr.status().state).toBe("ready");
+  });
+
+  it("starts no server when switched off while it looks for a port", async () => {
+    let givePort;
+    const h = harness({ getFreePort: () => new Promise((resolve) => (givePort = resolve)) });
+    h.asr.enable();
+    await flush();
+
+    h.asr.disable();
+    givePort(40123);
+    await flush();
+
+    expect(h.spawned).toEqual([]);
+    expect(h.asr.status().state).toBe("off");
+  });
+
+  it("fails and keeps no file when the download cannot be written", async () => {
+    const h = harness();
+    fs.mkdirSync(`${h.modelPath}.part`, { recursive: true });
+    h.asr.enable();
+    await flush();
+
+    expect(h.asr.status().state).toBe("failed");
+    expect(fs.existsSync(h.modelPath)).toBe(false);
+    expect(h.spawned).toEqual([]);
   });
 });

@@ -29,6 +29,7 @@ const LOCAL_PATIENCE = 2;
 
 const LOCAL_MIN_WAIT_MS = 2000;
 
+// The name of the local model in the timing history and the double-press copy.
 const LOCAL_LABEL = "Nano (local)";
 
 // A merged text longer than this is no transcript any more: the model answered
@@ -440,7 +441,7 @@ class Controller {
   // transcript, any text confirmed after release, and an optional summary.
   async _finishLive(bytes, rec, mode, cfg, timing) {
     this.lastTranscripts = [];
-    const local = this._startLocal(bytes, cfg, timing, this.now(), this.dictionary.current(), []);
+    const local = this._startLocal(bytes, cfg, timing, this.now(), this.dictionary.current(), this.lastTranscripts);
     const settle = this._trackModel(timing, "Microsoft (live)", this.now());
     let transcript;
     try {
@@ -451,7 +452,6 @@ class Controller {
       const fallback = !rec.typedAny && local ? await local.catch(() => null) : null;
       if (fallback) {
         fallback.model.typed = true;
-        this.lastTranscripts.push({ label: LOCAL_LABEL, text: fallback.text });
         rec.pending = "";
         rec.lane.push(fallback.text);
         timing.text = fallback.text;
@@ -498,7 +498,9 @@ class Controller {
   // transcript (see _pickWinner), or, with a merge model, one text written
   // from all of them (see _mergeTexts); later answers and failures are ignored.
   // Microsoft runs both its non-streaming model and, when a session ran during
-  // the hold, the session's final transcript.
+  // the hold, the session's final transcript. The local model runs next to
+  // them and is typed only when the cloud models are too slow or fail (see
+  // _cloudOrLocal).
   async _race(bytes, mode, cfg, rec, timing) {
     const models = cfg.transcriptionModels || ["mistral"];
     const transcripts = [];
@@ -543,8 +545,12 @@ class Controller {
           ? await this._mergeTexts(runs, dict, cfg, timing, startedAt, mode)
           : await this._pickWinner(runs, timing, startedAt);
     }
-    // Every cloud model failed or heard nothing: the local text is the answer.
-    if (!winner && local) winner = await local.catch(() => null);
+    // Every cloud model failed: the local text is the answer. When they only
+    // heard nothing, nothing is typed, as without the local model.
+    if (!winner && local) {
+      const settled = await Promise.allSettled(runs.map((run) => run.promise));
+      if (settled.some((s) => s.reason)) winner = await local.catch(() => null);
+    }
     if (!winner) {
       // Every model failed or heard nothing; the first real error is reported.
       const settled = await Promise.allSettled(runs.map((run) => run.promise));
@@ -579,12 +585,7 @@ class Controller {
   // fallback is switched off or its server is not running.
   _startLocal(bytes, cfg, timing, startedAt, dict, transcripts) {
     if (!cfg.localFallback || !this.local || !this.local.ready()) return null;
-    let run;
-    try {
-      run = Promise.resolve(this.local.transcribe(bytes, { language: cfg.language }));
-    } catch (err) {
-      run = Promise.reject(err);
-    }
+    const run = this.local.transcribe(bytes, { language: cfg.language });
     const promise = this._runModel(timing, startedAt, LOCAL_LABEL, false, run, dict, transcripts);
     promise.catch(() => {});
     return promise;
