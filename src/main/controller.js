@@ -22,6 +22,15 @@ const MERGE_PATIENCE = 2;
 // two pieces; then the merge counts as failed.
 const MERGE_TIMEOUT_MS = 5000;
 
+// The local model is only a fallback: a cloud text that comes within this many
+// times the answer time of the local model, and at least within
+// LOCAL_MIN_WAIT_MS after the requests started, is typed instead.
+const LOCAL_PATIENCE = 2;
+
+const LOCAL_MIN_WAIT_MS = 2000;
+
+const LOCAL_LABEL = "Nano (local)";
+
 // A merged text longer than this is no transcript any more: the model answered
 // the dictation instead of writing it down.
 const mergeLimit = (longestTranscript) => 2 * longestTranscript + 20;
@@ -58,6 +67,8 @@ class Controller {
     this.getMicrosoftApiKey = deps.getMicrosoftApiKey || (() => null);
     this.openMicrosoftStream = deps.openMicrosoftStream;
     this.microsoftTranscribe = deps.microsoftTranscribe;
+    // { ready(), transcribe(bytes, opts) } of the local fallback model, or null.
+    this.local = deps.local || null;
     this.copyToClipboard = deps.copyToClipboard || null;
     // { load() → Promise<dictionary>, current() → dictionary }; see dictionary.js.
     this.dictionary = deps.dictionary || {
@@ -361,6 +372,7 @@ class Controller {
       queueMs: 0,
       models: [],
       primaryWaitMs: null,
+      cloudWaitMs: null,
       mergeWaitMs: null,
       mergeMs: null,
       mergeFailed: false,
@@ -391,7 +403,7 @@ class Controller {
         timing.queueMs = this.now() - (timing.at + timing.audioMs);
         try {
           const cfg = this.getConfig();
-          if (rec && rec.lane) await this._finishLive(rec, mode, cfg, timing);
+          if (rec && rec.lane) await this._finishLive(bytes, rec, mode, cfg, timing);
           else await this._race(bytes, mode, cfg, rec, timing);
         } catch (err) {
           this._setState("error");
@@ -426,14 +438,26 @@ class Controller {
 
   // The live text is already typed (or queued); what is left is the final
   // transcript, any text confirmed after release, and an optional summary.
-  async _finishLive(rec, mode, cfg, timing) {
+  async _finishLive(bytes, rec, mode, cfg, timing) {
     this.lastTranscripts = [];
+    const local = this._startLocal(bytes, cfg, timing, this.now(), this.dictionary.current(), []);
     const settle = this._trackModel(timing, "Microsoft (live)", this.now());
     let transcript;
     try {
       transcript = await rec.session.finish();
     } catch (err) {
       settle("failed", err);
+      // Nothing is typed yet, so the local text can take the place of the live text.
+      const fallback = !rec.typedAny && local ? await local.catch(() => null) : null;
+      if (fallback) {
+        fallback.model.typed = true;
+        this.lastTranscripts.push({ label: LOCAL_LABEL, text: fallback.text });
+        rec.pending = "";
+        rec.lane.push(fallback.text);
+        timing.text = fallback.text;
+        await this._closeLane(rec.lane, fallback.text, mode, cfg, timing);
+        return;
+      }
       this._flushLive(rec, true);
       await rec.lane.close();
       throw err;
@@ -483,28 +507,9 @@ class Controller {
     const hints = dict.hints;
     const runs = [];
     const startedAt = this.now();
-    // An empty transcript rejects with null, so a faster silent answer does
-    // not hide a slower real one.
     const add = (label, provider, run, live = false) => {
       const primary = provider === cfg.primaryModel;
-      const settle = this._trackModel(timing, label, startedAt, primary);
-      runs.push({
-        primary,
-        live,
-        promise: run.then(
-          (raw) => {
-            const t = applyDictionary(raw, dict);
-            const model = settle(t ? "ok" : "empty", null, raw);
-            if (!t) return Promise.reject(null);
-            transcripts.push({ label, text: t });
-            return { model, text: t };
-          },
-          (err) => {
-            settle("failed", err);
-            throw err;
-          }
-        ),
-      });
+      runs.push({ primary, live, promise: this._runModel(timing, startedAt, label, primary, run, dict, transcripts) });
     };
     if (models.includes("mistral")) {
       add(
@@ -529,11 +534,17 @@ class Controller {
       }));
     }
     if (rec) add("Microsoft (live)", "microsoft", rec.session.finish(), true);
+    const local = this._startLocal(bytes, cfg, timing, startedAt, dict, transcripts);
 
-    const winner =
-      cfg.mergeModel && runs.length > 1
-        ? await this._mergeTexts(runs, dict, cfg, timing, startedAt, mode)
-        : await this._pickWinner(runs, timing, startedAt);
+    let winner = local ? await this._cloudOrLocal(runs, local, startedAt, timing) : null;
+    if (!winner) {
+      winner =
+        cfg.mergeModel && runs.length > 1
+          ? await this._mergeTexts(runs, dict, cfg, timing, startedAt, mode)
+          : await this._pickWinner(runs, timing, startedAt);
+    }
+    // Every cloud model failed or heard nothing: the local text is the answer.
+    if (!winner && local) winner = await local.catch(() => null);
     if (!winner) {
       // Every model failed or heard nothing; the first real error is reported.
       const settled = await Promise.allSettled(runs.map((run) => run.promise));
@@ -543,6 +554,57 @@ class Controller {
     }
     winner.model.typed = true;
     if (!winner.streamed) await this._typeResult(winner.text, mode, cfg, timing);
+  }
+
+  // Resolves with { model, text } of one model. An empty transcript rejects
+  // with null, so a faster silent answer does not hide a slower real one.
+  _runModel(timing, startedAt, label, primary, run, dict, transcripts) {
+    const settle = this._trackModel(timing, label, startedAt, primary);
+    return run.then(
+      (raw) => {
+        const t = applyDictionary(raw, dict);
+        const model = settle(t ? "ok" : "empty", null, raw);
+        if (!t) return Promise.reject(null);
+        transcripts.push({ label, text: t });
+        return { model, text: t };
+      },
+      (err) => {
+        settle("failed", err);
+        throw err;
+      }
+    );
+  }
+
+  // Asks the local model next to the cloud models. Returns null when the local
+  // fallback is switched off or its server is not running.
+  _startLocal(bytes, cfg, timing, startedAt, dict, transcripts) {
+    if (!cfg.localFallback || !this.local || !this.local.ready()) return null;
+    let run;
+    try {
+      run = Promise.resolve(this.local.transcribe(bytes, { language: cfg.language }));
+    } catch (err) {
+      run = Promise.reject(err);
+    }
+    const promise = this._runModel(timing, startedAt, LOCAL_LABEL, false, run, dict, transcripts);
+    promise.catch(() => {});
+    return promise;
+  }
+
+  // Resolves with the local text when no cloud text came within the patience
+  // of the local model, or with null when a cloud text came first or every
+  // cloud model failed.
+  async _cloudOrLocal(runs, local, startedAt, timing) {
+    const never = new Promise(() => {});
+    const fallback = local.then(async (winner) => {
+      const elapsed = this.now() - startedAt;
+      const patience = Math.max(elapsed * LOCAL_PATIENCE, LOCAL_MIN_WAIT_MS) - elapsed;
+      await this.wait(patience);
+      return { winner, patience };
+    }, () => never);
+    const first = await Promise.race([firstText(runs).then(() => null), fallback]);
+    if (!first) return null;
+    timing.cloudWaitMs = first.patience;
+    return first.winner;
   }
 
   // Resolves with the run whose text is typed, or with null when no model gave

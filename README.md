@@ -112,6 +112,37 @@ the model then answered the dictation instead of writing it down. The timing
 history shows the wait and the merge as their own steps, and a double press
 copies the merged text under `[Merged]`.
 
+### Local fallback
+
+With **Local fallback** switched on in Settings, VoiceTyper also transcribes
+each dictation on your PC with [Cohere Transcribe 2
+Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M
+parameters, Apache 2.0). It runs on the CPU in a
+[CrispASR](https://github.com/CrispStrobe/CrispASR) server (MIT) that only
+listens on `127.0.0.1` and needs a random key, which changes at each start.
+The local model starts at the same time as the cloud models.
+
+- The first cloud text is typed as usual (with the primary and merge rules)
+  when it comes within 2 times the answer time of the local model, and at least
+  within 2 s. Example: the local text comes after 0.6 s, so the cloud models
+  get until 2.0 s. A local text after 1.5 s gives them until 3.0 s.
+- When no cloud text comes in that time, the local text is typed.
+- When every cloud model fails or hears nothing, the local text is typed at
+  once.
+- With Microsoft alone (live typing), the local text is typed only when the
+  live session fails before it typed anything.
+
+The first switch-on downloads CrispASR 0.8.57 for the Windows CPU (9 MB) and
+the Q4_K model (270 MB) into `%APPDATA%\VoiceTyper\local-model`. Both files
+are pinned and checked with SHA-256. The line under the switch shows the
+download and the state of the server. The server uses about 0.3 GB of memory
+when idle and 1 GB while it transcribes; switch the fallback off to stop it.
+
+On 60 dictations of the author (German and English, 15 minutes), the local
+model had a word error rate of 4.5 % and needed a median of 1.0 s (90 % within
+2.6 s) on an Intel Core Ultra 7 265K with 8 threads. Most of its errors were
+spelling differences such as "Pizzaherstellung" for "Pizza-Herstellung".
+
 ### Copy every transcript
 
 Double-press the record key (two short taps, the second within 0.4 s of the
@@ -337,6 +368,9 @@ The same Settings window lets you configure:
 - **Primary model** — one of the checked models, or none. The transcript of the
   primary is preferred to a faster transcript of another model, within a time
   limit (see [Primary model](#primary-model)). Defaults to none.
+- **Local fallback** — transcribes on your PC as well and types that text when
+  no cloud model answers in time (see [Local fallback](#local-fallback)). Off
+  by default.
 - **Merge model** — a chat model that writes one text from the transcripts of
   the checked models, or none (see [Merge model](#merge-model)). The list is
   the same as for the summary model. Defaults to none.
@@ -387,7 +421,7 @@ That includes `transcriptionModels` (a list of `"mistral"`, `"google"` and
 `"microsoft"`; an older `transcriptionProvider` value is read once and
 converted), `primaryModel` (one of the checked models, or `""` for none),
 `mergeModel` (a provider-prefixed chat model, or `""` for none),
-`microsoftEndpoint`, `microsoftDeployment`, `dictionaryPath`, and the
+`microsoftEndpoint`, `microsoftDeployment`, `dictionaryPath`, `localFallback`, and the
 provider-prefixed `summaryModel`. The API keys are stored separately
 (encrypted, as `key.enc` for Mistral, `google-key.enc` for Google and
 `microsoft-key.enc` for Microsoft) in the same directory and are not part of
@@ -426,8 +460,9 @@ devices or network access.
 
 Transcription requires an active internet connection. Recorded audio is sent to
 the provider you select — Mistral's Voxtral API, Google's Gemini API,
-Microsoft's Foundry APIs, or, with several models checked, to each of them;
-VoiceTyper does not transcribe audio locally. With Microsoft the audio leaves
+Microsoft's Foundry APIs, or, with several models checked, to each of them.
+Only the [local fallback](#local-fallback) transcribes on your PC; it needs the
+internet only for its first download. With Microsoft the audio leaves
 your machine while you speak, not after you release the key.
 
 The summary command sends the transcript text to the summary model's API in a

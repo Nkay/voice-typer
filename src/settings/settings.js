@@ -164,6 +164,19 @@ function fillPrimarySelect(selected) {
   select.value = [...select.options].some((opt) => opt.value === wanted) ? wanted : "";
 }
 
+function showLocalStatus(status) {
+  const line = document.getElementById("localStatus");
+  const texts = {
+    off: "",
+    installing: `Downloading the local model… ${Math.round(((status && status.progress) || 0) * 100)} %`,
+    starting: "Starting the local model…",
+    ready: "The local model is ready.",
+    failed: `The local model does not work: ${status && status.error}`,
+  };
+  line.textContent = texts[status && status.state] || "";
+  line.classList.toggle("error", Boolean(status && status.state === "failed"));
+}
+
 function setStatus(text, isError) {
   const status = document.getElementById("status");
   status.textContent = text;
@@ -172,8 +185,11 @@ function setStatus(text, isError) {
 
 async function init() {
   try {
-    const { config, hasKey, hasGoogleKey, hasMicrosoftKey, keys, models, modelsError } =
+    const { config, hasKey, hasGoogleKey, hasMicrosoftKey, keys, models, modelsError, localStatus } =
       await window.settingsAPI.get();
+    document.getElementById("localFallback").checked = config.localFallback;
+    showLocalStatus(localStatus);
+    window.settingsAPI.onLocalStatus(showLocalStatus);
 
     fillKeySelect(document.getElementById("recordKey"), keys, config.recordKey);
     fillKeySelect(document.getElementById("summaryModifier"), keys, config.summaryModifier, {
@@ -221,6 +237,7 @@ async function init() {
             separator: document.getElementById("separator").value,
             micDeviceId: micValue || null,
             autoLaunch: document.getElementById("autoLaunch").checked,
+            localFallback: document.getElementById("localFallback").checked,
             transcriptionModels: [...document.querySelectorAll('input[name="transcriptionModel"]:checked')].map(
               (box) => box.value
             ),

@@ -37,6 +37,10 @@ const DEFAULTS = {
   // A plain text file of names and terms, for example in a OneDrive folder so
   // that every PC uses the same list. "" means no dictionary.
   dictionaryPath: "",
+  // Cohere Transcribe 2 Nano on this PC, asked next to the cloud models. Its
+  // text is typed only when no cloud text comes in time (Controller._cloudOrLocal).
+  // The first switch-on downloads the model (about 290 MB).
+  localFallback: false,
 };
 
 const LANGUAGES = ["auto", "de", "en"];
@@ -115,6 +119,7 @@ function validateConfig(config) {
       : DEFAULTS.summaryPrompt;
   if (!SEPARATORS.includes(c.separator)) c.separator = DEFAULTS.separator;
   c.autoLaunch = Boolean(c.autoLaunch);
+  c.localFallback = Boolean(c.localFallback);
   const models = Array.isArray(c.transcriptionModels) ? c.transcriptionModels : [];
   c.transcriptionModels = TRANSCRIPTION_MODELS.filter((m) => models.includes(m));
   if (c.transcriptionModels.length === 0) c.transcriptionModels = [...DEFAULTS.transcriptionModels];
