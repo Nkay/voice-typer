@@ -27,6 +27,7 @@ function harness(overrides = {}) {
   const clipboard = [];
   const sessions = [];
   const openWaits = [];
+  const history = [];
   const config = {
     model: "voxtral-mini-transcribe-3",
     language: "auto",
@@ -50,7 +51,7 @@ function harness(overrides = {}) {
         cancel() {
           this.cancelled = true;
         },
-        finish: () => new Promise(() => {}),
+        finish: overrides.finish || (() => new Promise(() => {})),
         delta: (text) => opts.onDelta(text),
       };
       sessions.push(session);
@@ -72,6 +73,8 @@ function harness(overrides = {}) {
     minHoldMs: 1000,
     now: () => nowMs,
     sampleRate: 16000,
+    history: { add: (t) => history.push(t), update() {} },
+    ...overrides.deps,
   });
   controller.start();
 
@@ -93,6 +96,12 @@ function harness(overrides = {}) {
     fireWav(100);
     press(100);
   };
+  // Three taps that stop a triple-tap recording; `modes` are those of the taps.
+  const tripleStop = ({ gapMs = 5000, modes = [] } = {}) => {
+    press(100, { gapMs, mode: modes[0] });
+    press(100, { mode: modes[1] });
+    press(100, { mode: modes[2] });
+  };
 
   return {
     controller,
@@ -102,9 +111,11 @@ function harness(overrides = {}) {
     notifications,
     clipboard,
     sessions,
+    history,
     advance,
     press,
     tripleTap,
+    tripleStop,
     fireWav,
     endWaits: async () => {
       openWaits.splice(0).forEach((resolve) => resolve());
@@ -122,43 +133,136 @@ describe("Controller triple tap", () => {
     expect(h.recorder.starts).toHaveLength(3);
     expect(h.recorder.stops).toBe(2);
     expect(h.controller.isRecording()).toBe(true);
-    expect(h.notifications).toEqual(["Recording — tap the record key to stop"]);
+    expect(h.notifications).toEqual(["Recording — tap the record key three times to stop"]);
   });
 
-  it("stops with the next tap and types the transcript", async () => {
+  it("goes on after one or two taps", () => {
     const h = harness();
     h.tripleTap();
 
     h.press(100, { gapMs: 5000 });
-    h.fireWav(5200);
+    h.press(100);
+
+    expect(h.controller.isRecording()).toBe(true);
+    expect(h.recorder.stops).toBe(2);
+    expect(h.recorder.starts).toHaveLength(3);
+  });
+
+  it("stops with three taps and copies the transcript to the clipboard instead of typing it", async () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.tripleStop();
+    h.fireWav(5800);
     await flush();
 
     expect(h.recorder.starts).toHaveLength(3);
     expect(h.recorder.stops).toBe(3);
     expect(h.controller.isRecording()).toBe(false);
-    expect(h.typed).toEqual(["text"]);
+    expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["text"]);
+    expect(h.notifications.at(-1)).toBe("Transcript copied to the clipboard");
   });
 
-  it("adds a summary when the stopping tap asks for one", async () => {
+  it("does not stop for three taps that are too slow", () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.press(100, { gapMs: 5000 });
+    h.press(100, { gapMs: 500 });
+    h.press(100, { gapMs: 500 });
+
+    expect(h.controller.isRecording()).toBe(true);
+  });
+
+  it("does not stop when a hold breaks the row", () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.press(100, { gapMs: 5000 });
+    h.press(100);
+    h.press(1200);
+    h.press(100);
+
+    expect(h.controller.isRecording()).toBe(true);
+  });
+
+  it("marks the dictation in the history as copied to the clipboard", async () => {
+    const h = harness();
+    h.press(1200);
+    h.fireWav(1200);
+    h.tripleTap();
+
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.history.map((t) => t.clipboard)).toEqual([false, true]);
+  });
+
+  it("says so when the clipboard cannot be written", async () => {
+    const h = harness({
+      deps: {
+        copyToClipboard: () => {
+          throw new Error("busy");
+        },
+      },
+    });
+    h.tripleTap();
+
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.typed).toEqual([]);
+    expect(h.notifications.at(-1)).toBe("Could not copy to the clipboard");
+  });
+
+  it("copies the summary as well when one of the stop taps asks for one", async () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.tripleStop({ modes: ["summary"] });
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["text\n\nsummary"]);
+  });
+
+  it("copies the summary when only the last stop tap asks for one", async () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.tripleStop({ modes: [undefined, undefined, "summary"] });
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.clipboard).toEqual(["text\n\nsummary"]);
+  });
+
+  it("forgets the summary of a stop tap when the row breaks", async () => {
     const h = harness();
     h.tripleTap();
 
     h.press(100, { gapMs: 5000, mode: "summary" });
-    h.fireWav(5200);
+    h.tripleStop();
+    h.fireWav(5800);
     await flush();
 
-    expect(h.typed).toEqual([{ parts: ["text", "summary"], separator: "blank-line" }]);
+    expect(h.clipboard).toEqual(["text"]);
   });
 
-  it("types nothing when the recording is stopped before the minimum length", async () => {
+  it("copies nothing when the recording is stopped before the minimum length", async () => {
     const h = harness();
     h.tripleTap();
 
-    h.press(100, { gapMs: 300 });
-    h.fireWav(500);
+    h.tripleStop({ gapMs: 50 });
+    h.fireWav(150);
     await flush();
 
     expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual([]);
     expect(h.controller.isRecording()).toBe(false);
   });
 
@@ -198,11 +302,11 @@ describe("Controller triple tap", () => {
     expect(h.typed).toEqual(["text"]);
   });
 
-  it("records with a normal hold again after the recording was stopped", async () => {
+  it("records and types with a normal hold again after the recording was stopped", async () => {
     const h = harness();
     h.tripleTap();
-    h.press(100, { gapMs: 5000 });
-    h.fireWav(5200);
+    h.tripleStop();
+    h.fireWav(5800);
     await flush();
 
     h.press(1200, { gapMs: 2000 });
@@ -210,47 +314,36 @@ describe("Controller triple tap", () => {
     await flush();
 
     expect(h.recorder.starts).toHaveLength(4);
-    expect(h.typed).toEqual(["text", "text"]);
+    expect(h.clipboard).toEqual(["text"]);
+    expect(h.typed).toEqual(["text"]);
   });
 
   it("needs three new taps to start again", async () => {
     const h = harness();
     h.tripleTap();
-    h.press(100, { gapMs: 5000 });
-    h.fireWav(5200);
+    h.tripleStop();
+    h.fireWav(5800);
     await flush();
 
-    h.press(100);
+    h.press(100, { gapMs: 1000 });
     h.press(100);
 
     expect(h.controller.isRecording()).toBe(false);
   });
 
-  it("still types when another tap follows the stop tap before the audio arrives", async () => {
+  it("still copies when another tap follows the stop taps before the audio arrives", async () => {
     const h = harness();
     h.tripleTap();
-    h.press(100, { gapMs: 5000 });
+    h.tripleStop({ modes: ["summary"] });
 
     h.press(100);
-    h.fireWav(5200, h.recorder.starts[2].id);
+    h.fireWav(5800, h.recorder.starts[2].id);
     await flush();
 
-    expect(h.typed).toEqual(["text"]);
+    expect(h.clipboard).toEqual(["text\n\nsummary"]);
   });
 
-  it("keeps the summary of the stop tap when another tap follows before the audio arrives", async () => {
-    const h = harness();
-    h.tripleTap();
-    h.press(100, { gapMs: 5000, mode: "summary" });
-
-    h.press(100);
-    h.fireWav(5200, h.recorder.starts[2].id);
-    await flush();
-
-    expect(h.typed).toEqual([{ parts: ["text", "summary"], separator: "blank-line" }]);
-  });
-
-  it("stops and types the transcript when the app is paused", async () => {
+  it("stops and copies the transcript when the app is paused", async () => {
     const h = harness();
     h.tripleTap();
     h.advance(5000);
@@ -261,23 +354,67 @@ describe("Controller triple tap", () => {
 
     expect(h.recorder.stops).toBe(3);
     expect(h.controller.isRecording()).toBe(false);
-    expect(h.typed).toEqual(["text"]);
+    expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["text"]);
   });
 
-  it("types Microsoft live text while the recording runs", async () => {
+  it("copies the transcript only when the app is paused after a summary tap", async () => {
+    const h = harness();
+    h.tripleTap();
+    h.press(100, { gapMs: 5000, mode: "summary" });
+    h.advance(5000);
+
+    h.controller.setPaused(true);
+    h.fireWav(10300);
+    await flush();
+
+    expect(h.clipboard).toEqual(["text"]);
+  });
+
+  it("copies the streamed merge text instead of typing it", async () => {
+    const h = harness({
+      config: { transcriptionModels: ["mistral", "google"], mergeModel: "mistral/small" },
+      deps: {
+        summarize: async (_text, { onDelta }) => {
+          onDelta("merged ");
+          onDelta("text");
+          return "merged text";
+        },
+      },
+    });
+    h.tripleTap();
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+    await h.endWaits();
+    await flush();
+
+    expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["merged text"]);
+  });
+
+  it("does not type Microsoft live text, and copies the final text of the session", async () => {
     const h = harness({
       config: { transcriptionModels: ["microsoft"], microsoftEndpoint: "https://res.services.ai.azure.com" },
+      finish: async () => "live text",
     });
     h.tripleTap();
 
     h.advance(2000);
     h.sessions.at(-1).delta("live text");
     await flush();
+    expect(h.typed).toEqual([]);
 
-    expect(h.typed).toEqual(["live text"]);
+    h.tripleStop();
+    h.fireWav(7800);
+    await flush();
+    await flush();
+
+    expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["live text"]);
   });
 
-  it("keeps the Microsoft session of a long recording when the stop tap goes down", () => {
+  it("keeps the Microsoft session of a long recording when a stop tap goes down", () => {
     const h = harness({
       config: { transcriptionModels: ["microsoft"], microsoftEndpoint: "https://res.services.ai.azure.com" },
     });

@@ -73,7 +73,7 @@ function describeTiming(entry) {
   if (typed) {
     // Live text is typed during the hold, so only the end of it is measured.
     rows.push({
-      label: entry.live ? "typing after the last answer" : "typing",
+      label: entry.clipboard ? "copy to the clipboard" : entry.live ? "typing after the last answer" : "typing",
       value: seconds(entry.typingMs),
       note: entry.live ? `${entry.chars} characters in total, typed live` : `${entry.chars} characters`,
       ms: entry.typingMs,

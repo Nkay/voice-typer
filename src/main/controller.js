@@ -6,8 +6,8 @@ const PROVIDER_LABELS = { MicrosoftError: "Microsoft", GoogleError: "Google" };
 
 // Taps this short, each this soon after the one before, count as one gesture:
 // two copy the last transcripts, three start a recording that continues after
-// the release. A tap is known only at its release, so a longer press still
-// records as usual.
+// the release, until three more taps stop it. A tap is known only at its
+// release, so a longer press still records as usual.
 const TAP_MS = 400;
 
 // When another model answers before the primary model, the primary gets until
@@ -98,8 +98,13 @@ class Controller {
     this.releasedAt = -Infinity;
     // Short taps in a row so far.
     this.taps = 0;
-    // True while a recording started by a triple tap runs with the key up.
+    // True while a recording started by a triple tap runs with the key up. It
+    // ends with three more taps (counted in `taps`), and its text goes to the
+    // clipboard instead of being typed. `latchPressedAt` is the press of a stop
+    // tap, `latchSummary` whether the stop taps so far asked for a summary.
     this.latched = false;
+    this.latchPressedAt = 0;
+    this.latchSummary = false;
     // The copy of a double press waits for a possible third tap: `pendingCopy`
     // identifies the running wait, `heldCopy` is a copy whose wait a new press
     // interrupted.
@@ -147,8 +152,11 @@ class Controller {
   setPaused(paused) {
     this.paused = Boolean(paused);
     // No key is held during a triple-tap recording, so it would go on while
-    // the app shows "paused". It ends like with the stop tap.
-    if (this.paused && this.latched) this._onStop();
+    // the app shows "paused". It ends like with the stop taps.
+    if (this.paused && this.latched) {
+      this.latchSummary = false;
+      this._endLatch();
+    }
     this._idle();
   }
 
@@ -190,6 +198,11 @@ class Controller {
   }
 
   _onStart() {
+    // A tap during a triple-tap recording only counts toward the stop.
+    if (this.latched) {
+      this.latchPressedAt = this.now();
+      return;
+    }
     if (this.paused) return;
     const cfg = this.getConfig();
     const missing = this._missingCredential(cfg);
@@ -198,7 +211,6 @@ class Controller {
       this._setState("error");
       return;
     }
-    // Also true for the tap that stops a triple-tap recording.
     if (this.recording) return;
     // Here, not only when Microsoft is checked: a stale live lane blocks every
     // later dictation, whatever the models are now.
@@ -295,35 +307,66 @@ class Controller {
   _onStop(payload) {
     if (!this.recording) return;
     const now = this.now();
+    const summary = Boolean(payload && payload.mode === "summary");
+    // During a triple-tap recording `pressedAt` stays the start of the recording.
+    const pressedAt = this.latched ? this.latchPressedAt : this.pressedAt;
+    const isTap = now - pressedAt < TAP_MS;
+    const inRow = pressedAt - this.releasedAt < TAP_MS;
+    this.taps = !isTap ? 0 : inRow ? this.taps + 1 : 1;
+    if (this.latched) {
+      // Three taps in a row stop it; the summary modifier on any of them adds
+      // the summary.
+      this.releasedAt = now;
+      this.latchSummary = this.taps > 0 && (summary || (this.taps > 1 && this.latchSummary));
+      if (this.taps === 3) this._endLatch();
+      return;
+    }
     const heldCopy = this.heldCopy;
     this.heldCopy = false;
-    if (this.latched) {
-      this.latched = false;
-    } else {
-      const isTap = now - this.pressedAt < TAP_MS;
-      const inRow = this.pressedAt - this.releasedAt < TAP_MS;
-      this.taps = !isTap ? 0 : inRow ? this.taps + 1 : 1;
-      if (this.taps === 3) {
-        // The recording of this tap goes on until the next tap; the copy of
-        // the two taps before it is dropped.
-        this.taps = 0;
-        this.latched = true;
-        this.notify("VoiceTyper", "Recording — tap the record key to stop");
-        return;
-      }
+    if (this.taps === 3) {
+      // The recording of this tap goes on until three more taps; the copy of
+      // the two taps before it is dropped.
+      this.taps = 0;
+      this._startLatch();
+      return;
     }
-    this.recording = false;
-    this.releasedAt = now;
-    this.lastHoldMs = now - this.pressedAt;
-    this.pendingMode = payload && payload.mode === "summary" ? "summary" : "transcript";
-    this.stops.set(this.currentCaptureId, { holdMs: this.lastHoldMs, mode: this.pendingMode, releasedAt: now });
-    const rec = this.streams.get(this.currentCaptureId);
-    if (rec) rec.stoppedAt = now;
-    this.recorder.stop();
+    this._release(now, summary ? "summary" : "transcript");
     // A press that interrupted the wait of a double press was no third tap.
     if (heldCopy) this._copyTranscripts();
     // A double press; the recordings of both taps are too short to count.
     if (this.taps === 2) this._copyAfterWait();
+  }
+
+  _startLatch() {
+    this.latched = true;
+    // The text goes to the clipboard, so Microsoft does not type live.
+    const rec = this.streams.get(this.currentCaptureId);
+    if (rec && rec.lane) {
+      rec.lane.discard();
+      rec.lane = null;
+    }
+    this.notify("VoiceTyper", "Recording — tap the record key three times to stop");
+  }
+
+  _endLatch() {
+    const mode = this.latchSummary ? "summary" : "transcript";
+    this.latchSummary = false;
+    this.taps = 0;
+    this._release(this.now(), mode);
+  }
+
+  // Ends the recording. The text of a triple-tap recording goes to the
+  // clipboard instead of being typed.
+  _release(now, mode) {
+    this.recording = false;
+    this.releasedAt = now;
+    this.lastHoldMs = now - this.pressedAt;
+    this.pendingMode = mode;
+    this.stops.set(this.currentCaptureId, { holdMs: this.lastHoldMs, mode, releasedAt: now, clipboard: this.latched });
+    this.latched = false;
+    const rec = this.streams.get(this.currentCaptureId);
+    if (rec) rec.stoppedAt = now;
+    this.recorder.stop();
   }
 
   // A third tap in time turns the double press into a triple tap, so the copy
@@ -374,6 +417,7 @@ class Controller {
       models: [],
       primaryWaitMs: null,
       cloudWaitMs: null,
+      clipboard: Boolean(stop.clipboard),
       mergeWaitMs: null,
       mergeMs: null,
       mergeFailed: false,
@@ -657,8 +701,9 @@ class Controller {
     const texts = [...arrived];
     if (texts.length === 1) return texts[0];
 
-    // The merged text is typed while it streams in, like live Microsoft text.
-    const lane = this.mergeLanes.open();
+    // The merged text is typed while it streams in, like live Microsoft text;
+    // for the clipboard it is collected and copied at the end.
+    const lane = timing.clipboard ? this._clipboardLane() : this.mergeLanes.open();
     // The fields of a live record (see _flushLive); `typed` collects the text
     // pushed to the lane.
     const out = {
@@ -730,11 +775,13 @@ class Controller {
 
   async _typeResult(text, mode, cfg, timing) {
     const summary = mode === "summary" ? await this._summarizeOrNotify(text, cfg, timing) : null;
+    const full = summary ? text + separatorText(cfg.separator) + summary : text;
     const startedAt = this.now();
-    if (summary) await this._safeType(() => this.typer.typeParts([text, summary], cfg.separator));
+    if (timing.clipboard) this._copyResult(full, "Transcript copied to the clipboard");
+    else if (summary) await this._safeType(() => this.typer.typeParts([text, summary], cfg.separator));
     else await this._safeType(() => this.typer.type(text));
     timing.typingMs = this.now() - startedAt;
-    timing.chars = text.length + (summary ? separatorText(cfg.separator).length + summary.length : 0);
+    timing.chars = full.length;
     timing.text = text;
   }
 
@@ -782,6 +829,28 @@ class Controller {
     }
   }
 
+  // Collects the text of a streamed merge and copies it when the lane closes.
+  _clipboardLane() {
+    let text = "";
+    return {
+      push: (part) => {
+        text += part;
+      },
+      discard() {},
+      close: async () => this._copyResult(text, "Transcript copied to the clipboard"),
+    };
+  }
+
+  _copyResult(text, message) {
+    try {
+      this.copyToClipboard(text);
+      this.notify("VoiceTyper", message);
+    } catch (err) {
+      console.error("VoiceTyper: clipboard write failed", err);
+      this.notify("VoiceTyper", "Could not copy to the clipboard");
+    }
+  }
+
   // One transcript is copied as it is; several are labelled by model.
   _copyTranscripts() {
     const list = this.lastTranscripts;
@@ -790,14 +859,7 @@ class Controller {
       return;
     }
     const text = list.length === 1 ? list[0].text : list.map((t) => `[${t.label}]\n${t.text}`).join("\n\n");
-    try {
-      this.copyToClipboard(text);
-    } catch (err) {
-      console.error("VoiceTyper: clipboard write failed", err);
-      this.notify("VoiceTyper", "Could not copy to the clipboard");
-      return;
-    }
-    this.notify("VoiceTyper", list.length === 1 ? "Transcript copied" : `${list.length} transcripts copied`);
+    this._copyResult(text, list.length === 1 ? "Transcript copied" : `${list.length} transcripts copied`);
   }
 
   // Typing stopped because Shift, Ctrl, Alt or Win stayed down; continuing
