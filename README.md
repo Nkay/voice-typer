@@ -128,14 +128,16 @@ third tap follows.
 Tap the record key three times (three short taps, each within 0.4 s of the one
 before) to start a recording that goes on after you let go. A notification
 confirms it and the tray icon shows the recording state. Tap the record key
-once more to stop; the recording is then transcribed and typed like any other
-dictation. Hold the **summary modifier** during that last tap to get the
-summary as well. With **Microsoft** alone the text is typed while you speak,
-hands-free.
+three times again to stop. One or two taps, or a longer press, do not stop it.
+The recording is then transcribed like any other dictation, but the text goes
+to the clipboard instead of being typed, and a notification says so. Paste it
+with Ctrl+V where you want it. Hold the **summary modifier** during one of the
+three stop taps to get the summary as well. Microsoft does not type live during
+such a recording.
 
 Pausing VoiceTyper from the tray menu also stops the recording, and its
-transcript is typed. There is no time limit: the recording runs until you tap
-the key. Remember
+transcript goes to the clipboard. There is no time limit: the recording runs
+until you tap the key three times. Remember
 that Google rejects recordings of more than about seven minutes, and that with
 Microsoft checked the audio is sent while the recording runs.
 
