@@ -7,4 +7,5 @@ contextBridge.exposeInMainWorld("settingsAPI", {
   createDictionary: () => ipcRenderer.invoke("dictionary:create"),
   openDictionary: (path) => ipcRenderer.invoke("dictionary:open", path),
   describeDictionary: (path) => ipcRenderer.invoke("dictionary:describe", path),
+  onLocalStatus: (cb) => ipcRenderer.on("local:status", (_e, status) => cb(status)),
 });
