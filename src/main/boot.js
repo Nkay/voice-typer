@@ -21,6 +21,8 @@ const { normalizeEndpoint } = require("../shared/microsoft.js");
 const { KEYS } = require("../shared/keys.js");
 const { createTimingHistory } = require("./timingHistory.js");
 const { createRecordings } = require("./recordings.js");
+const { createLocalAsr } = require("./localAsr.js");
+const { transcribe: localTranscribe } = require("../shared/local-transcriber.js");
 const { describeTiming } = require("../shared/timing-format.js");
 const { TEMPLATE, createDictionaryStore, describeDictionaryFile } = require("../shared/dictionary.js");
 
@@ -194,6 +196,28 @@ function boot({
 
     app.setLoginItemSettings({ openAtLogin: state.config.autoLaunch });
 
+    // Only the end of a download and a failure without a restart are notified.
+    let downloaded = false;
+    state.localAsr = createLocalAsr({
+      dir: path.join(userData, "local-model"),
+      onStatus: (status) => {
+        if (status.state === "installing") downloaded = true;
+        if (status.state === "off") downloaded = false;
+        if (status.state === "ready" && downloaded) {
+          downloaded = false;
+          notify("VoiceTyper", "The local model is installed and ready");
+        }
+        if (status.state === "failed" && !status.restarting) {
+          downloaded = false;
+          notify("VoiceTyper", `Local model: ${status.error}`);
+        }
+        if (state.settingsWin && !state.settingsWin.isDestroyed()) {
+          state.settingsWin.webContents.send("local:status", status);
+        }
+      },
+    });
+    if (state.config.localFallback) state.localAsr.enable();
+
     state.hiddenWin = createHiddenWindow();
 
     const recorder = createRecorderBridge({
@@ -263,6 +287,10 @@ function boot({
       getMicrosoftApiKey: () => state.secrets.getMicrosoftKey(),
       openMicrosoftStream,
       microsoftTranscribe,
+      local: {
+        ready: () => Boolean(state.localAsr.server()),
+        transcribe: (bytes, opts) => localTranscribe(bytes, { ...opts, server: state.localAsr.server() }),
+      },
       copyToClipboard: clipboard ? (text) => clipboard.writeText(text) : null,
       dictionary,
       history: state.history,
@@ -299,6 +327,7 @@ function boot({
         keys: KEYS,
         models: state.models,
         modelsError: state.modelsError,
+        localStatus: state.localAsr.status(),
       };
     });
 
@@ -382,6 +411,8 @@ function boot({
       if (microsoftKeyChanged) state.secrets.setMicrosoftKey(microsoftApiKey);
 
       app.setLoginItemSettings({ openAtLogin: state.config.autoLaunch });
+      if (state.config.localFallback) state.localAsr.enable();
+      else state.localAsr.disable();
       state.hotkey.setBindings({
         recordKey: state.config.recordKey,
         summaryModifier: state.config.summaryModifier,
@@ -442,6 +473,7 @@ function boot({
   app.on("before-quit", () => {
     if (state.hotkey) state.hotkey.stop();
     if (state.tray) state.tray.destroy();
+    if (state.localAsr) state.localAsr.disable();
   });
 }
 

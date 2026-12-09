@@ -284,4 +284,10 @@ describe("config dictionaryPath", () => {
     expect(cfg.mergeConfig({ dictionaryPath: "  C:\\OneDrive\\dict.txt " }).dictionaryPath).toBe("C:\\OneDrive\\dict.txt");
     expect(cfg.mergeConfig({ dictionaryPath: 42 }).dictionaryPath).toBe("");
   });
+
+  it("keeps the local fallback switched off unless it is switched on", () => {
+    expect(cfg.mergeConfig({}).localFallback).toBe(false);
+    expect(cfg.mergeConfig({ localFallback: true }).localFallback).toBe(true);
+    expect(cfg.mergeConfig({ localFallback: "yes" }).localFallback).toBe(true);
+  });
 });

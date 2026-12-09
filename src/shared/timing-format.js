@@ -46,6 +46,9 @@ function describeTiming(entry) {
   if (entry.primaryWaitMs != null) {
     rows.push({ label: "wait for primary", value: seconds(entry.primaryWaitMs), note: "", ms: entry.primaryWaitMs });
   }
+  if (entry.cloudWaitMs != null) {
+    rows.push({ label: "wait for cloud models", value: seconds(entry.cloudWaitMs), note: "", ms: entry.cloudWaitMs });
+  }
   if (entry.mergeWaitMs != null) {
     rows.push({ label: "wait for other models", value: seconds(entry.mergeWaitMs), note: "", ms: entry.mergeWaitMs });
   }

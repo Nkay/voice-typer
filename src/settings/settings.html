@@ -51,6 +51,12 @@
       <label for="modelMicrosoft" style="margin:0;font-weight:400;">Microsoft</label>
     </div>
     <div class="hint">All checked models are asked at the same time; the first transcript is typed, unless you choose a primary model below. Microsoft alone types confirmed text while you speak. Typing waits while Shift, Ctrl, Alt, AltGr or Win is down, so with a modifier as the record key the text starts when you release it.</div>
+    <div class="row">
+      <input id="localFallback" type="checkbox" />
+      <label for="localFallback" style="margin:0;font-weight:400;">Local fallback (Cohere Transcribe 2 Nano, on this PC)</label>
+    </div>
+    <div id="localStatus" class="hint"></div>
+    <div class="hint">The local model hears every dictation next to the checked models. Its text is typed only when no checked model answers within 2 times the answer time of the local model, and at least within 2 seconds, or when all of them fail. The first switch-on downloads about 290 MB. The model uses about 0.3 GB of memory when idle and 1 GB while it transcribes.</div>
     <label>Primary model
       <select id="primaryModel"></select>
       <div class="hint">With a primary model, its transcript is typed even if another checked model answers first. The primary gets 1.5 times the answer time of that other model; then the other transcript is typed. A primary that fails or hears nothing does not delay the other transcript.</div>
