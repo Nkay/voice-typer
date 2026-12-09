@@ -137,9 +137,9 @@ such a recording.
 
 Pausing VoiceTyper from the tray menu also stops the recording, and its
 transcript goes to the clipboard. There is no time limit: the recording runs
-until you tap the key three times. Remember
-that Google rejects recordings of more than about seven minutes, and that with
-Microsoft checked the audio is sent while the recording runs.
+until you tap the key three times. Remember that Google rejects recordings of
+more than about seven minutes, and that with Microsoft checked the audio is sent
+while the recording runs.
 
 Also holding the **summary modifier** (Right Shift by default) at any point during
 the hold upgrades that recording to transcript + summary: release the record key

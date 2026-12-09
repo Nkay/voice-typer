@@ -27,6 +27,7 @@ function harness(overrides = {}) {
   const clipboard = [];
   const sessions = [];
   const openWaits = [];
+  const history = [];
   const config = {
     model: "voxtral-mini-transcribe-3",
     language: "auto",
@@ -50,7 +51,7 @@ function harness(overrides = {}) {
         cancel() {
           this.cancelled = true;
         },
-        finish: () => new Promise(() => {}),
+        finish: overrides.finish || (() => new Promise(() => {})),
         delta: (text) => opts.onDelta(text),
       };
       sessions.push(session);
@@ -72,6 +73,7 @@ function harness(overrides = {}) {
     minHoldMs: 1000,
     now: () => nowMs,
     sampleRate: 16000,
+    history: { add: (t) => history.push(t), update() {} },
     ...overrides.deps,
   });
   controller.start();
@@ -94,11 +96,11 @@ function harness(overrides = {}) {
     fireWav(100);
     press(100);
   };
-  // Three taps that stop a triple-tap recording; `mode` is that of the first one.
-  const tripleStop = ({ gapMs = 5000, mode = "transcript" } = {}) => {
-    press(100, { gapMs, mode });
-    press(100);
-    press(100);
+  // Three taps that stop a triple-tap recording; `modes` are those of the taps.
+  const tripleStop = ({ gapMs = 5000, modes = [] } = {}) => {
+    press(100, { gapMs, mode: modes[0] });
+    press(100, { mode: modes[1] });
+    press(100, { mode: modes[2] });
   };
 
   return {
@@ -109,6 +111,7 @@ function harness(overrides = {}) {
     notifications,
     clipboard,
     sessions,
+    history,
     advance,
     press,
     tripleTap,
@@ -161,32 +164,93 @@ describe("Controller triple tap", () => {
     expect(h.notifications.at(-1)).toBe("Transcript copied to the clipboard");
   });
 
-  it("does not stop for three taps that are too slow, or when a hold breaks the row", () => {
+  it("does not stop for three taps that are too slow", () => {
     const h = harness();
     h.tripleTap();
 
     h.press(100, { gapMs: 5000 });
     h.press(100, { gapMs: 500 });
     h.press(100, { gapMs: 500 });
+
     expect(h.controller.isRecording()).toBe(true);
+  });
+
+  it("does not stop when a hold breaks the row", () => {
+    const h = harness();
+    h.tripleTap();
 
     h.press(100, { gapMs: 5000 });
     h.press(100);
     h.press(1200);
     h.press(100);
+
     expect(h.controller.isRecording()).toBe(true);
+  });
+
+  it("marks the dictation in the history as copied to the clipboard", async () => {
+    const h = harness();
+    h.press(1200);
+    h.fireWav(1200);
+    h.tripleTap();
+
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.history.map((t) => t.clipboard)).toEqual([false, true]);
+  });
+
+  it("says so when the clipboard cannot be written", async () => {
+    const h = harness({
+      deps: {
+        copyToClipboard: () => {
+          throw new Error("busy");
+        },
+      },
+    });
+    h.tripleTap();
+
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.typed).toEqual([]);
+    expect(h.notifications.at(-1)).toBe("Could not copy to the clipboard");
   });
 
   it("copies the summary as well when one of the stop taps asks for one", async () => {
     const h = harness();
     h.tripleTap();
 
-    h.tripleStop({ mode: "summary" });
+    h.tripleStop({ modes: ["summary"] });
     h.fireWav(5800);
     await flush();
 
     expect(h.typed).toEqual([]);
     expect(h.clipboard).toEqual(["text\n\nsummary"]);
+  });
+
+  it("copies the summary when only the last stop tap asks for one", async () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.tripleStop({ modes: [undefined, undefined, "summary"] });
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.clipboard).toEqual(["text\n\nsummary"]);
+  });
+
+  it("forgets the summary of a stop tap when the row breaks", async () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.press(100, { gapMs: 5000, mode: "summary" });
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+
+    expect(h.clipboard).toEqual(["text"]);
   });
 
   it("copies nothing when the recording is stopped before the minimum length", async () => {
@@ -270,7 +334,7 @@ describe("Controller triple tap", () => {
   it("still copies when another tap follows the stop taps before the audio arrives", async () => {
     const h = harness();
     h.tripleTap();
-    h.tripleStop({ mode: "summary" });
+    h.tripleStop({ modes: ["summary"] });
 
     h.press(100);
     h.fireWav(5800, h.recorder.starts[2].id);
@@ -291,6 +355,19 @@ describe("Controller triple tap", () => {
     expect(h.recorder.stops).toBe(3);
     expect(h.controller.isRecording()).toBe(false);
     expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["text"]);
+  });
+
+  it("copies the transcript only when the app is paused after a summary tap", async () => {
+    const h = harness();
+    h.tripleTap();
+    h.press(100, { gapMs: 5000, mode: "summary" });
+    h.advance(5000);
+
+    h.controller.setPaused(true);
+    h.fireWav(10300);
+    await flush();
+
     expect(h.clipboard).toEqual(["text"]);
   });
 
@@ -316,17 +393,25 @@ describe("Controller triple tap", () => {
     expect(h.clipboard).toEqual(["merged text"]);
   });
 
-  it("does not type Microsoft live text while the recording runs", async () => {
+  it("does not type Microsoft live text, and copies the final text of the session", async () => {
     const h = harness({
       config: { transcriptionModels: ["microsoft"], microsoftEndpoint: "https://res.services.ai.azure.com" },
+      finish: async () => "live text",
     });
     h.tripleTap();
 
     h.advance(2000);
     h.sessions.at(-1).delta("live text");
     await flush();
+    expect(h.typed).toEqual([]);
+
+    h.tripleStop();
+    h.fireWav(7800);
+    await flush();
+    await flush();
 
     expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["live text"]);
   });
 
   it("keeps the Microsoft session of a long recording when a stop tap goes down", () => {

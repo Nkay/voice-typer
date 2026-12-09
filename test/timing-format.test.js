@@ -102,6 +102,13 @@ describe("describeTiming", () => {
     ]);
   });
 
+  it("names the last step a copy for a dictation that went to the clipboard", () => {
+    const view = describeTiming(base({ clipboard: true }));
+
+    expect(view.rows.at(-1).label).toBe("copy to the clipboard");
+    expect(row(view, "typing")).toBeUndefined();
+  });
+
   it("shows the summary step only for a dictation with a summary", () => {
     expect(row(describeTiming(base()), "summary")).toBeUndefined();
 
