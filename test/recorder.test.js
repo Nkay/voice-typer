@@ -64,7 +64,7 @@ function loadRecorder() {
     console: { error: () => {} },
   });
 
-  return { mics, contexts, nodes, sent, start: (id) => handlers.start({ id }), stop: () => handlers.stop() };
+  return { mics, contexts, nodes, sent, start: (id) => handlers.start({ id }), stop: (id) => handlers.stop(id) };
 }
 
 describe("recorder page", () => {
@@ -136,6 +136,31 @@ describe("recorder page", () => {
     expect(r.mics[0].stream.stopped).toBe(true);
     expect(r.contexts.every((context) => context.closed)).toBe(true);
     expect(r.nodes).toHaveLength(0);
+  });
+
+  it("runs two captures at the same time and stops each by its id", async () => {
+    const r = loadRecorder();
+    r.start(1);
+    r.mics[0].open();
+    await flush();
+    r.nodes[0].feed(128);
+
+    r.start(2);
+    r.mics[1].open();
+    await flush();
+    r.nodes[0].feed(128);
+    r.nodes[1].feed(128);
+    r.stop(2);
+
+    expect(r.sent).toEqual([{ id: 2, samples: 128 }]);
+    expect(r.mics[1].stream.stopped).toBe(true);
+    expect(r.mics[0].stream.stopped).toBe(false);
+
+    r.nodes[0].feed(128);
+    r.stop(1);
+
+    expect(r.sent[1]).toEqual({ id: 1, samples: 384 });
+    expect(r.contexts.every((context) => context.closed)).toBe(true);
   });
 
   it("sends no audio for a capture whose microphone failed", async () => {

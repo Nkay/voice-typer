@@ -160,6 +160,8 @@ Tap the record key three times (three short taps, each within 0.4 s of the one
 before) to start a recording that goes on after you let go. A notification
 confirms it and the tray icon shows the recording state. Tap the record key
 three times again to stop. One or two taps, or a longer press, do not stop it.
+A longer press during the recording is a normal dictation: its text is typed as
+usual, and the recording goes on.
 The recording is then transcribed like any other dictation, but the text goes
 to the clipboard instead of being typed, and a notification says so. Paste it
 with Ctrl+V where you want it. Hold the **summary modifier** during one of the
@@ -167,10 +169,14 @@ three stop taps to get the summary as well. Microsoft does not type live during
 such a recording.
 
 Pausing VoiceTyper from the tray menu also stops the recording, and its
-transcript goes to the clipboard. There is no time limit: the recording runs
-until you tap the key three times. Remember that Google rejects recordings of
-more than about seven minutes, and that with Microsoft checked the audio is sent
-while the recording runs.
+transcript goes to the clipboard. A recording stops by itself after one hour; a
+notification says so, and the transcript goes to the clipboard. Remember that
+with Microsoft checked the audio is sent while the recording runs.
+
+A recording of more than about five minutes goes to each model in pieces of
+five minutes, cut in a pause, and the texts are joined. The transcript of a
+long recording can take a few minutes; dictations in that time are typed as
+usual.
 
 Also holding the **summary modifier** (Right Shift by default) at any point during
 the hold upgrades that recording to transcript + summary: release the record key
@@ -225,7 +231,9 @@ each one how long every step took:
 Under each model row is what that model answered, under **merge** the answer
 of the merge model, and under **typing** the text that was typed. **Play
 recording** plays the audio of the dictation, so you can compare what you said
-with what came back.
+with what came back. **Retry** sends the recording to the models again, for
+example after a network failure. The text of a retry goes to the clipboard, and
+the retry is a new entry at the top of the list.
 
 The heading of each dictation gives the length of the recording and the total
 time from the release of the key until typing finished. The slowest step on the
@@ -482,8 +490,8 @@ staged through Google's Files API first.
 
 Because the Google path sends the audio inline, it inherits the API's
 request-size limit — about seven minutes of speech at VoiceTyper's 16 kHz mono
-capture. A longer recording is rejected before it leaves your machine, with a
-notification saying so; the Mistral path has no such ceiling.
+capture. VoiceTyper sends a longer recording in pieces of five minutes, so the
+limit is not reached.
 
 ## License
 

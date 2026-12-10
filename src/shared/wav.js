@@ -26,8 +26,8 @@ function toPcm16(samples, inputSampleRate, targetSampleRate = 16000) {
   return out;
 }
 
-function encodeWav(samples, inputSampleRate, targetSampleRate = 16000) {
-  const body = toPcm16(samples, inputSampleRate, targetSampleRate);
+// A WAV file of 16-bit mono PCM: `body` with the header before it.
+function wavOf(body, sampleRate = 16000) {
   const out = new Uint8Array(44 + body.length);
   const view = new DataView(out.buffer);
 
@@ -35,7 +35,7 @@ function encodeWav(samples, inputSampleRate, targetSampleRate = 16000) {
     for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
   };
 
-  const byteRate = targetSampleRate * 2; // mono, 16-bit
+  const byteRate = sampleRate * 2; // mono, 16-bit
   writeString(0, "RIFF");
   view.setUint32(4, 36 + body.length, true);
   writeString(8, "WAVE");
@@ -43,7 +43,7 @@ function encodeWav(samples, inputSampleRate, targetSampleRate = 16000) {
   view.setUint32(16, 16, true); // fmt chunk size
   view.setUint16(20, 1, true); // PCM
   view.setUint16(22, 1, true); // mono
-  view.setUint32(24, targetSampleRate, true);
+  view.setUint32(24, sampleRate, true);
   view.setUint32(28, byteRate, true);
   view.setUint16(32, 2, true); // block align
   view.setUint16(34, 16, true); // bits per sample
@@ -53,4 +53,8 @@ function encodeWav(samples, inputSampleRate, targetSampleRate = 16000) {
   return out;
 }
 
-module.exports = { resample, toPcm16, encodeWav };
+function encodeWav(samples, inputSampleRate, targetSampleRate = 16000) {
+  return wavOf(toPcm16(samples, inputSampleRate, targetSampleRate), targetSampleRate);
+}
+
+module.exports = { resample, toPcm16, wavOf, encodeWav };

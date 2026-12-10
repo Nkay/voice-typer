@@ -65,7 +65,9 @@ function createRecordings({ dir, limit = LIMIT, fsp = fs.promises }) {
       return name;
     },
     writeEntry(entry) {
-      if (!entry || !entry.recording || !writes.has(entry.recording)) return;
+      // The log stays that of the dictation itself, not of a retry in the
+      // history window.
+      if (!entry || entry.retry || !entry.recording || !writes.has(entry.recording)) return;
       const name = entry.recording;
       const json = JSON.stringify(entry, null, 2);
       chain(name, async () => {

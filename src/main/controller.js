@@ -1,6 +1,7 @@
 const { createTypingLanes } = require("./typingLanes.js");
 const { separatorText } = require("./typer.js");
 const { EMPTY: EMPTY_DICTIONARY, applyDictionary, liveCut } = require("../shared/dictionary.js");
+const { splitWav, transcribeInPieces } = require("../shared/long-audio.js");
 
 const PROVIDER_LABELS = { MicrosoftError: "Microsoft", GoogleError: "Google" };
 
@@ -9,6 +10,10 @@ const PROVIDER_LABELS = { MicrosoftError: "Microsoft", GoogleError: "Google" };
 // the release, until three more taps stop it. A tap is known only at its
 // release, so a longer press still records as usual.
 const TAP_MS = 400;
+
+// A recording stops by itself after this long. A triple-tap recording that the
+// user forgot would otherwise run for hours.
+const MAX_RECORDING_MS = 60 * 60 * 1000;
 
 // When another model answers before the primary model, the primary gets until
 // this many times the answer time of that model. Then the other text is typed.
@@ -87,24 +92,38 @@ class Controller {
     this.minHoldMs = deps.minHoldMs != null ? deps.minHoldMs : 1000;
     this.now = deps.now || Date.now;
     this.wait = deps.wait || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    // Calls `fn` after `ms`; returns the function that cancels the call.
+    this.startTimer =
+      deps.startTimer ||
+      ((ms, fn) => {
+        const timer = setTimeout(fn, ms);
+        if (timer.unref) timer.unref();
+        return () => clearTimeout(timer);
+      });
     this.sampleRate = deps.sampleRate || 16000;
 
     this.paused = false;
+    // True while the record key is down and its capture runs.
     this.recording = false;
     this.working = false;
     this.queue = [];
+    // The dictations for the clipboard that are in work; see _runAside.
+    this.aside = 0;
+    // The functions that cancel the time limit of each running capture, by
+    // capture id.
+    this.limits = new Map();
     this.pressedAt = 0;
     this.lastHoldMs = Infinity;
     this.releasedAt = -Infinity;
     // Short taps in a row so far.
     this.taps = 0;
-    // True while a recording started by a triple tap runs with the key up. It
-    // ends with three more taps (counted in `taps`), and its text goes to the
-    // clipboard instead of being typed. `latchPressedAt` is the press of a stop
-    // tap, `latchSummary` whether the stop taps so far asked for a summary.
-    this.latched = false;
-    this.latchPressedAt = 0;
-    this.latchSummary = false;
+    // The recording started by a triple tap, while it runs with the key up:
+    // { captureId, startedAt, summary }, else null. It ends with three more
+    // taps (counted in `taps`), and its text goes to the clipboard instead of
+    // being typed. `summary` tells whether the stop taps so far asked for a
+    // summary. Each press during it starts a capture of its own, so a longer
+    // press is a normal dictation.
+    this.latch = null;
     // The copy of a double press waits for a possible third tap: `pendingCopy`
     // identifies the running wait, `heldCopy` is a copy whose wait a new press
     // interrupted.
@@ -153,8 +172,8 @@ class Controller {
     this.paused = Boolean(paused);
     // No key is held during a triple-tap recording, so it would go on while
     // the app shows "paused". It ends like with the stop taps.
-    if (this.paused && this.latched) {
-      this.latchSummary = false;
+    if (this.paused && this.latch) {
+      this.latch.summary = false;
       this._endLatch();
     }
     this._idle();
@@ -165,6 +184,11 @@ class Controller {
   }
 
   isRecording() {
+    return this.recording || Boolean(this.latch);
+  }
+
+  // True while the record key is down.
+  isHolding() {
     return this.recording;
   }
 
@@ -188,7 +212,8 @@ class Controller {
   _idle() {
     if (this.paused) return this._setState("paused");
     // A pump that finishes during the next hold must not hide the recording.
-    if (this.recording) return this._setState("recording");
+    if (this.isRecording()) return this._setState("recording");
+    if (this.working || this.aside > 0) return this._setState("processing");
     this._setState(this._missingCredential(this.getConfig()) ? "error" : "active");
   }
 
@@ -198,11 +223,6 @@ class Controller {
   }
 
   _onStart() {
-    // A tap during a triple-tap recording only counts toward the stop.
-    if (this.latched) {
-      this.latchPressedAt = this.now();
-      return;
-    }
     if (this.paused) return;
     const cfg = this.getConfig();
     const missing = this._missingCredential(cfg);
@@ -219,9 +239,10 @@ class Controller {
     this.dictionary.load();
 
     const models = cfg.transcriptionModels || ["mistral"];
-    const streams = models.includes("microsoft");
     const captureId = ++this.captureSeq;
-    if (streams && !this._openStream(captureId, models.length === 1, cfg)) return;
+    const streams = models.includes("microsoft") && this._openStream(captureId, models.length === 1, cfg);
+    // During a triple-tap recording the press must still count as a stop tap.
+    if (models.includes("microsoft") && !streams && !this.latch) return;
 
     if (this.pendingCopy) {
       this.pendingCopy = null;
@@ -232,6 +253,20 @@ class Controller {
     this.pressedAt = this.now();
     this._setState("recording");
     this.recorder.start(streams ? { stream: true, id: captureId } : { id: captureId });
+    this.limits.set(captureId, this.startTimer(MAX_RECORDING_MS, () => this._onLimit(captureId)));
+  }
+
+  // The capture ran for MAX_RECORDING_MS: it ends as if the user had ended it.
+  _onLimit(captureId) {
+    this.limits.delete(captureId);
+    if (this.latch && this.latch.captureId === captureId) {
+      this.notify("VoiceTyper", "The recording stopped after one hour — its transcript goes to the clipboard");
+      this._endLatch();
+    } else if (this.recording && this.currentCaptureId === captureId) {
+      this.notify("VoiceTyper", "The recording stopped after one hour");
+      this.taps = 0;
+      this._release(this.now(), "transcript");
+    }
   }
 
   // Opens the Microsoft session for this hold. Only Microsoft alone types live;
@@ -308,26 +343,25 @@ class Controller {
     if (!this.recording) return;
     const now = this.now();
     const summary = Boolean(payload && payload.mode === "summary");
-    // During a triple-tap recording `pressedAt` stays the start of the recording.
-    const pressedAt = this.latched ? this.latchPressedAt : this.pressedAt;
-    const isTap = now - pressedAt < TAP_MS;
-    const inRow = pressedAt - this.releasedAt < TAP_MS;
+    const isTap = now - this.pressedAt < TAP_MS;
+    const inRow = this.pressedAt - this.releasedAt < TAP_MS;
     this.taps = !isTap ? 0 : inRow ? this.taps + 1 : 1;
-    if (this.latched) {
-      // Three taps in a row stop it; the summary modifier on any of them adds
-      // the summary.
-      this.releasedAt = now;
-      this.latchSummary = this.taps > 0 && (summary || (this.taps > 1 && this.latchSummary));
-      if (this.taps === 3) this._endLatch();
-      return;
-    }
+    // Three taps in a row stop a triple-tap recording; the summary modifier on
+    // any of them adds the summary.
+    if (this.latch) this.latch.summary = this.taps > 0 && (summary || (this.taps > 1 && this.latch.summary));
     const heldCopy = this.heldCopy;
     this.heldCopy = false;
     if (this.taps === 3) {
-      // The recording of this tap goes on until three more taps; the copy of
-      // the two taps before it is dropped.
+      // The copy of the two taps before this one is dropped.
       this.taps = 0;
-      this._startLatch();
+      if (this.latch) {
+        // The capture of this tap is too short to count.
+        this._release(now, "transcript");
+        this._endLatch();
+      } else {
+        // The recording of this tap goes on until three more taps.
+        this._startLatch();
+      }
       return;
     }
     this._release(now, summary ? "summary" : "transcript");
@@ -337,10 +371,13 @@ class Controller {
     if (this.taps === 2) this._copyAfterWait();
   }
 
+  // The capture of the press that just ended goes on without the key.
   _startLatch() {
-    this.latched = true;
+    this.latch = { captureId: this.currentCaptureId, startedAt: this.pressedAt, summary: false };
+    this.recording = false;
+    this.currentCaptureId = null;
     // The text goes to the clipboard, so Microsoft does not type live.
-    const rec = this.streams.get(this.currentCaptureId);
+    const rec = this.streams.get(this.latch.captureId);
     if (rec && rec.lane) {
       rec.lane.discard();
       rec.lane = null;
@@ -348,25 +385,33 @@ class Controller {
     this.notify("VoiceTyper", "Recording — tap the record key three times to stop");
   }
 
+  // Ends the triple-tap recording. Its text goes to the clipboard instead of
+  // being typed.
   _endLatch() {
-    const mode = this.latchSummary ? "summary" : "transcript";
-    this.latchSummary = false;
+    const latch = this.latch;
+    this.latch = null;
     this.taps = 0;
-    this._release(this.now(), mode);
+    const now = this.now();
+    this._stopCapture(latch.captureId, now - latch.startedAt, now, latch.summary ? "summary" : "transcript", true);
   }
 
-  // Ends the recording. The text of a triple-tap recording goes to the
-  // clipboard instead of being typed.
+  // Ends the recording of the press.
   _release(now, mode) {
     this.recording = false;
     this.releasedAt = now;
     this.lastHoldMs = now - this.pressedAt;
     this.pendingMode = mode;
-    this.stops.set(this.currentCaptureId, { holdMs: this.lastHoldMs, mode, releasedAt: now, clipboard: this.latched });
-    this.latched = false;
-    const rec = this.streams.get(this.currentCaptureId);
+    this._stopCapture(this.currentCaptureId, this.lastHoldMs, now, mode, false);
+  }
+
+  _stopCapture(captureId, holdMs, now, mode, clipboard) {
+    const cancelLimit = this.limits.get(captureId);
+    if (cancelLimit) cancelLimit();
+    this.limits.delete(captureId);
+    this.stops.set(captureId, { holdMs, mode, releasedAt: now, clipboard });
+    const rec = this.streams.get(captureId);
     if (rec) rec.stoppedAt = now;
-    this.recorder.stop();
+    this.recorder.stop(captureId);
   }
 
   // A third tap in time turns the double press into a triple tap, so the copy
@@ -405,19 +450,35 @@ class Controller {
     }
     // A WAV without a release before it has no release time to measure from.
     const releasedAt = Number.isFinite(stop.releasedAt) ? stop.releasedAt : wavAt;
-    // One entry of the timing history. `at` is the moment the key came up;
-    // every duration is in milliseconds. `models` holds one record per asked
-    // model.
-    const timing = {
+    const timing = this._timing({
       at: releasedAt,
       live: Boolean(rec && rec.lane),
       recordMs: Math.round(durationMs),
       audioMs: wavAt - releasedAt,
+      clipboard: Boolean(stop.clipboard),
+      recording: this.recordings.save(bytes, releasedAt),
+    });
+    const job = { bytes, mode: stop.mode, rec, timing };
+    if (timing.clipboard) this._runAside(job);
+    else {
+      this.queue.push(job);
+      this._pump().catch((err) => console.error("VoiceTyper: pump failed", err));
+    }
+  }
+
+  // One entry of the timing history. `at` is the moment the key came up; every
+  // duration is in milliseconds. `models` holds one record per asked model.
+  _timing(fields) {
+    return {
+      at: 0,
+      live: false,
+      recordMs: 0,
+      audioMs: 0,
       queueMs: 0,
       models: [],
       primaryWaitMs: null,
       cloudWaitMs: null,
-      clipboard: Boolean(stop.clipboard),
+      clipboard: false,
       mergeWaitMs: null,
       mergeMs: null,
       mergeFailed: false,
@@ -432,10 +493,38 @@ class Controller {
       text: null,
       mergeText: null,
       summaryText: null,
-      recording: this.recordings.save(bytes, releasedAt),
+      recording: null,
+      ...fields,
     };
-    this.queue.push({ bytes, mode: stop.mode, rec, timing });
-    this._pump().catch((err) => console.error("VoiceTyper: pump failed", err));
+  }
+
+  // Transcribes a saved recording again, for the history window. The text goes
+  // to the clipboard: the cursor is in the history window, not where the text
+  // belongs.
+  retry(bytes, recording) {
+    const samples = (bytes.length - 44) / 2;
+    const timing = this._timing({
+      at: this.now(),
+      recordMs: Math.round((samples / this.sampleRate) * 1000),
+      clipboard: true,
+      retry: true,
+      recording,
+    });
+    return this._runAside({ bytes, mode: "transcript", rec: null, timing });
+  }
+
+  // A text for the clipboard is not typed, so it does not wait in the queue of
+  // the typed dictations, and a dictation after it does not wait for it. A long
+  // recording can take minutes.
+  async _runAside(job) {
+    this.aside++;
+    this._idle();
+    try {
+      await this._process(job);
+    } finally {
+      this.aside--;
+      this._idle();
+    }
   }
 
   async _pump() {
@@ -443,24 +532,29 @@ class Controller {
     this.working = true;
     try {
       while (this.queue.length > 0) {
-        const { bytes, mode, rec, timing } = this.queue.shift();
+        const job = this.queue.shift();
         this._setState("processing");
-        timing.queueMs = this.now() - (timing.at + timing.audioMs);
-        try {
-          const cfg = this.getConfig();
-          if (rec && rec.lane) await this._finishLive(bytes, rec, mode, cfg, timing);
-          else await this._race(bytes, mode, cfg, rec, timing);
-        } catch (err) {
-          this._setState("error");
-          this.notify("VoiceTyper", this._errorMessage(err));
-        }
-        timing.totalMs = this.now() - timing.at;
-        this.history.add(timing);
+        job.timing.queueMs = this.now() - (job.timing.at + job.timing.audioMs);
+        await this._process(job);
       }
     } finally {
       this.working = false;
       this._idle();
     }
+  }
+
+  // Transcribes one dictation, gives out its text and adds it to the history.
+  async _process({ bytes, mode, rec, timing }) {
+    try {
+      const cfg = this.getConfig();
+      if (rec && rec.lane) await this._finishLive(bytes, rec, mode, cfg, timing);
+      else await this._race(bytes, mode, cfg, rec, timing);
+    } catch (err) {
+      this._setState("error");
+      this.notify("VoiceTyper", this._errorMessage(err));
+    }
+    timing.totalMs = this.now() - timing.at;
+    this.history.add(timing);
   }
 
   // Adds a model to the timing and returns the function that records how its
@@ -485,7 +579,8 @@ class Controller {
   // transcript, any text confirmed after release, and an optional summary.
   async _finishLive(bytes, rec, mode, cfg, timing) {
     this.lastTranscripts = [];
-    const local = this._startLocal(bytes, cfg, timing, this.now(), this.dictionary.current(), this.lastTranscripts);
+    const pieces = splitWav(bytes, this.sampleRate);
+    const local = this._startLocal(pieces, cfg, timing, this.now(), this.dictionary.current(), this.lastTranscripts);
     const settle = this._trackModel(timing, "Microsoft (live)", this.now());
     let transcript;
     try {
@@ -544,7 +639,8 @@ class Controller {
   // Microsoft runs both its non-streaming model and, when a session ran during
   // the hold, the session's final transcript. The local model runs next to
   // them and is typed only when the cloud models are too slow or fail (see
-  // _cloudOrLocal).
+  // _cloudOrLocal). A long recording goes to each model in pieces (see
+  // long-audio.js).
   async _race(bytes, mode, cfg, rec, timing) {
     const models = cfg.transcriptionModels || ["mistral"];
     const transcripts = [];
@@ -552,6 +648,9 @@ class Controller {
     const dict = await this.dictionary.load();
     const hints = dict.hints;
     const runs = [];
+    const pieces = splitWav(bytes, this.sampleRate);
+    const ask = (transcribe, opts) =>
+      transcribeInPieces(pieces, (piece, pieceOpts) => transcribe(piece, { ...opts, ...pieceOpts }));
     const startedAt = this.now();
     const add = (label, provider, run, live = false) => {
       const primary = provider === cfg.primaryModel;
@@ -561,18 +660,18 @@ class Controller {
       add(
         "Mistral",
         "mistral",
-        this.transcribe(bytes, { apiKey: this.getApiKey(), model: cfg.model, language: cfg.language, hints })
+        ask(this.transcribe, { apiKey: this.getApiKey(), model: cfg.model, language: cfg.language, hints })
       );
     }
     if (models.includes("google")) {
       add(
         "Google",
         "google",
-        this.googleTranscribe(bytes, { apiKey: this.getGoogleApiKey(), language: cfg.language, hints })
+        ask(this.googleTranscribe, { apiKey: this.getGoogleApiKey(), language: cfg.language, hints })
       );
     }
     if (models.includes("microsoft")) {
-      add("Microsoft", "microsoft", this.microsoftTranscribe(bytes, {
+      add("Microsoft", "microsoft", ask(this.microsoftTranscribe, {
         apiKey: this.getMicrosoftApiKey(),
         endpoint: cfg.microsoftEndpoint,
         language: cfg.language,
@@ -580,7 +679,7 @@ class Controller {
       }));
     }
     if (rec) add("Microsoft (live)", "microsoft", rec.session.finish(), true);
-    const local = this._startLocal(bytes, cfg, timing, startedAt, dict, transcripts);
+    const local = this._startLocal(pieces, cfg, timing, startedAt, dict, transcripts);
 
     let winner = local ? await this._cloudOrLocal(runs, local, startedAt, timing) : null;
     if (!winner) {
@@ -627,9 +726,14 @@ class Controller {
 
   // Asks the local model next to the cloud models. Returns null when the local
   // fallback is switched off or its server is not running.
-  _startLocal(bytes, cfg, timing, startedAt, dict, transcripts) {
+  _startLocal(pieces, cfg, timing, startedAt, dict, transcripts) {
     if (!cfg.localFallback || !this.local || !this.local.ready()) return null;
-    const run = this.local.transcribe(bytes, { language: cfg.language });
+    // One piece at a time: the local server works on one request at a time.
+    const run = transcribeInPieces(
+      pieces,
+      (piece, pieceOpts) => this.local.transcribe(piece, { language: cfg.language, ...pieceOpts }),
+      1
+    );
     const promise = this._runModel(timing, startedAt, LOCAL_LABEL, false, run, dict, transcripts);
     promise.catch(() => {});
     return promise;

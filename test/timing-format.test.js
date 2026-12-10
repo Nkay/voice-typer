@@ -177,6 +177,12 @@ describe("describeTiming", () => {
     expect(view.summary).toBe("recorded 6.4 s · nothing typed, ended 3.9 s after release");
   });
 
+  it("marks a retry and counts its time from the start", () => {
+    const view = describeTiming(base({ retry: true, clipboard: true }));
+
+    expect(view.summary).toMatch(/^recorded 6\.4 s · retry · typing finished [\d.]+ s after the start$/);
+  });
+
   it("names the typing step of a live dictation for what it measures", () => {
     const view = describeTiming(
       base({ live: true, models: [{ label: "Microsoft (live)", ms: 300, status: "ok", typed: true }], typingMs: 120 })

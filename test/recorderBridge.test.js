@@ -11,9 +11,9 @@ describe("recorderBridge", () => {
       getStartOpts: () => ({ micDeviceId: "abc" }),
     });
     bridge.start();
-    bridge.stop();
+    bridge.stop(7);
     expect(sent[0]).toEqual(["capture:start", { micDeviceId: "abc" }]);
-    expect(sent[1][0]).toBe("capture:stop");
+    expect(sent[1]).toEqual(["capture:stop", 7]);
   });
 
   it("sends an empty start opts object when no getStartOpts is provided", () => {

@@ -745,6 +745,23 @@ describe("timing history window", () => {
     expect(await captured.handlers["history:audio"]({}, "../config")).toBeNull();
   });
 
+  it("transcribes a recording again for the window, and nothing for another file", async () => {
+    const { deps, captured } = fakeDeps();
+    boot(deps);
+    captured.readyCb();
+    const dir = path.join(captured.userDataDir, "recordings");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "2026-11-15_16-05-19-007.wav"), Buffer.alloc(44 + 32000));
+
+    expect(await captured.handlers["history:retry"]({}, "../config")).toBe(false);
+    expect(await captured.handlers["history:retry"]({}, "2026-11-15_16-05-19-007")).toBe(true);
+
+    const list = await captured.handlers["history:get"]();
+    expect(list).toHaveLength(1);
+    expect(list[0].summary).toContain("recorded 1.0 s · retry · ");
+    expect(list[0].recording).toBe("2026-11-15_16-05-19-007");
+  });
+
   it("creates and opens the recordings folder", async () => {
     const { deps, captured } = fakeDeps();
     const opened = [];

@@ -85,11 +85,14 @@ function describeTiming(entry) {
     .filter((row) => row.ms != null && row.onPath !== false)
     .reduce((max, row) => (max === null || row.ms > max.ms ? row : max), null);
 
+  // A retry in the history window has no release; its time counts from the click.
+  const after = `${seconds(entry.totalMs, 1)} after ${entry.retry ? "the start" : "release"}`;
   return {
     at: entry.at,
     summary:
       `recorded ${seconds(entry.recordMs, 1)} · ` +
-      (typed ? `typing finished ${seconds(entry.totalMs, 1)} after release` : `nothing typed, ended ${seconds(entry.totalMs, 1)} after release`),
+      (entry.retry ? "retry · " : "") +
+      (typed ? `typing finished ${after}` : `nothing typed, ended ${after}`),
     rows: rows.map((row) => ({
       label: row.label,
       value: row.value,

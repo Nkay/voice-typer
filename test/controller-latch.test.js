@@ -15,8 +15,9 @@ function harness(overrides = {}) {
   const recorder = {
     starts: [],
     stops: 0,
+    stopped: [],
     start(opts) { this.starts.push(opts); },
-    stop() { this.stops++; },
+    stop(id) { this.stops++; this.stopped.push(id); },
     onWav(cb) { wavCb = cb; },
     onChunk() {},
   };
@@ -28,6 +29,10 @@ function harness(overrides = {}) {
   const sessions = [];
   const openWaits = [];
   const history = [];
+  // The time limits that run: { ms, fire }.
+  const timers = [];
+  // The capture of the triple-tap recording whose audio did not arrive yet.
+  let latchId = null;
   const config = {
     model: "voxtral-mini-transcribe-3",
     language: "auto",
@@ -69,6 +74,11 @@ function harness(overrides = {}) {
     notify: (_title, body) => notifications.push(body),
     copyToClipboard: (t) => clipboard.push(t),
     wait: () => new Promise((resolve) => openWaits.push(resolve)),
+    startTimer: (ms, fire) => {
+      const timer = { ms, fire };
+      timers.push(timer);
+      return () => timers.splice(timers.indexOf(timer), 1);
+    },
     minDurationMs: 200,
     minHoldMs: 1000,
     now: () => nowMs,
@@ -85,8 +95,15 @@ function harness(overrides = {}) {
     advance(holdMs);
     hotkey.emit("record-stop", { mode });
   };
-  // The audio of a capture arrives: by default of the one that started last.
-  const fireWav = (ms, id = recorder.starts.at(-1).id) => wavCb(wavOfMs(ms), id);
+  // The audio of a capture arrives: by default of the triple-tap recording,
+  // or else of the capture that started last.
+  const fireWav = (ms, id) => {
+    if (id === undefined) {
+      id = latchId ?? recorder.starts.at(-1).id;
+      latchId = null;
+    }
+    wavCb(wavOfMs(ms), id);
+  };
   // The recorder sends the audio of each tap, as the real one does.
   const tripleTap = () => {
     advance(1000);
@@ -95,6 +112,7 @@ function harness(overrides = {}) {
     press(100);
     fireWav(100);
     press(100);
+    latchId = recorder.starts.at(-1).id;
   };
   // Three taps that stop a triple-tap recording; `modes` are those of the taps.
   const tripleStop = ({ gapMs = 5000, modes = [] } = {}) => {
@@ -112,6 +130,8 @@ function harness(overrides = {}) {
     clipboard,
     sessions,
     history,
+    timers,
+    wav: (bytes, id) => wavCb(bytes, id),
     advance,
     press,
     tripleTap,
@@ -144,8 +164,7 @@ describe("Controller triple tap", () => {
     h.press(100);
 
     expect(h.controller.isRecording()).toBe(true);
-    expect(h.recorder.stops).toBe(2);
-    expect(h.recorder.starts).toHaveLength(3);
+    expect(h.recorder.stopped).toEqual([1, 2, 4, 5]);
   });
 
   it("stops with three taps and copies the transcript to the clipboard instead of typing it", async () => {
@@ -156,8 +175,7 @@ describe("Controller triple tap", () => {
     h.fireWav(5800);
     await flush();
 
-    expect(h.recorder.starts).toHaveLength(3);
-    expect(h.recorder.stops).toBe(3);
+    expect(h.recorder.stopped).toEqual([1, 2, 4, 5, 6, 3]);
     expect(h.controller.isRecording()).toBe(false);
     expect(h.typed).toEqual([]);
     expect(h.clipboard).toEqual(["text"]);
@@ -191,6 +209,7 @@ describe("Controller triple tap", () => {
     const h = harness();
     h.press(1200);
     h.fireWav(1200);
+    await flush();
     h.tripleTap();
 
     h.tripleStop();
@@ -313,7 +332,7 @@ describe("Controller triple tap", () => {
     h.fireWav(1200);
     await flush();
 
-    expect(h.recorder.starts).toHaveLength(4);
+    expect(h.recorder.starts).toHaveLength(7);
     expect(h.clipboard).toEqual(["text"]);
     expect(h.typed).toEqual(["text"]);
   });
@@ -423,7 +442,119 @@ describe("Controller triple tap", () => {
     h.advance(60000);
     h.hotkey.emit("record-start");
 
-    expect(h.sessions.at(-1).cancelled).toBe(false);
-    expect(h.sessions).toHaveLength(3);
+    expect(h.sessions[2].cancelled).toBe(false);
+    expect(h.sessions).toHaveLength(4);
+  });
+
+  it("types a normal dictation while the recording runs", async () => {
+    const h = harness();
+    h.tripleTap();
+
+    h.press(1500, { gapMs: 5000 });
+    h.fireWav(1500, h.recorder.starts.at(-1).id);
+    await flush();
+
+    expect(h.typed).toEqual(["text"]);
+    expect(h.clipboard).toEqual([]);
+    expect(h.controller.isRecording()).toBe(true);
+    expect(h.recorder.stopped).not.toContain(3);
+
+    h.tripleStop();
+    h.fireWav(12000);
+    await flush();
+
+    expect(h.typed).toEqual(["text"]);
+    expect(h.clipboard).toEqual(["text"]);
+  });
+
+  it("types a dictation while the transcript of the recording is still in work", async () => {
+    let answers = 0;
+    const h = harness({
+      // The first request is that of the long recording; it gets no answer.
+      deps: { transcribe: () => (answers++ === 0 ? new Promise(() => {}) : Promise.resolve("short")) },
+    });
+    h.tripleTap();
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+
+    h.press(1500, { gapMs: 2000 });
+    h.fireWav(1500);
+    await flush();
+
+    expect(h.typed).toEqual(["short"]);
+  });
+
+  it("stops the recording after one hour and says so", async () => {
+    const h = harness();
+    h.tripleTap();
+    expect(h.timers.map((t) => t.ms)).toEqual([60 * 60 * 1000]);
+
+    h.advance(60 * 60 * 1000);
+    h.timers[0].fire();
+    expect(h.recorder.stopped.at(-1)).toBe(3);
+    expect(h.controller.isRecording()).toBe(false);
+    expect(h.notifications.at(-1)).toBe("The recording stopped after one hour — its transcript goes to the clipboard");
+
+    h.fireWav(5000);
+    await flush();
+    expect(h.clipboard).toEqual(["text"]);
+  });
+
+  it("stops a held recording after one hour and types it", async () => {
+    const h = harness();
+    h.hotkey.emit("record-start");
+    h.advance(60 * 60 * 1000);
+    h.timers[0].fire();
+
+    expect(h.recorder.stopped).toEqual([1]);
+    expect(h.notifications).toEqual(["The recording stopped after one hour"]);
+    h.fireWav(5000);
+    await flush();
+    expect(h.typed).toEqual(["text"]);
+
+    // The release of the key afterwards stops nothing more.
+    h.hotkey.emit("record-stop", { mode: "transcript" });
+    expect(h.recorder.stops).toBe(1);
+  });
+
+  it("ends the time limit of a recording at its release", () => {
+    const h = harness();
+    h.press(1200);
+    expect(h.timers).toEqual([]);
+  });
+
+  it("transcribes a recording again for the history window and copies the text", async () => {
+    const h = harness();
+
+    await h.controller.retry(wavOfMs(3000), "2026-12-10_15-15-23-000");
+
+    expect(h.typed).toEqual([]);
+    expect(h.clipboard).toEqual(["text"]);
+    expect(h.history).toHaveLength(1);
+    expect(h.history[0]).toMatchObject({
+      retry: true,
+      clipboard: true,
+      recordMs: 3000,
+      recording: "2026-12-10_15-15-23-000",
+    });
+  });
+
+  it("sends a long recording to the model in pieces and joins the texts", async () => {
+    const sent = [];
+    const h = harness({
+      deps: {
+        transcribe: async (bytes, opts) => {
+          sent.push({ seconds: (bytes.length - 44) / 32000, timeoutMs: opts.timeoutMs });
+          return `part${sent.length}`;
+        },
+      },
+    });
+
+    await h.controller.retry(wavOfMs(11 * 60 * 1000), "2026-12-10_15-15-23-000");
+
+    expect(sent.map((s) => s.seconds)).toEqual([299.9, 299.9, 60.2]);
+    expect(sent.every((s) => s.timeoutMs === 120000)).toBe(true);
+    expect(h.clipboard).toEqual(["part1 part2 part3"]);
   });
 });
