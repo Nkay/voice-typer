@@ -76,7 +76,7 @@ describe("recorder page", () => {
 
     r.nodes[0].feed(128);
     r.nodes[0].feed(128);
-    r.stop();
+    r.stop(1);
 
     expect(r.sent).toEqual([{ id: 1, samples: 256 }]);
     expect(r.mics[0].stream.stopped).toBe(true);
@@ -86,7 +86,7 @@ describe("recorder page", () => {
   it("releases a capture that was stopped before its microphone opened, also when a new capture runs", async () => {
     const r = loadRecorder();
     r.start(1);
-    r.stop();
+    r.stop(1);
     r.start(2);
 
     r.mics[0].open();
@@ -98,7 +98,7 @@ describe("recorder page", () => {
     expect(r.nodes).toHaveLength(1);
 
     r.nodes[0].feed(128);
-    r.stop();
+    r.stop(2);
 
     expect(r.sent).toEqual([
       { id: 1, samples: 0 },
@@ -110,7 +110,7 @@ describe("recorder page", () => {
   it("keeps a new capture when the microphone of an old one fails late", async () => {
     const r = loadRecorder();
     r.start(1);
-    r.stop();
+    r.stop(1);
     r.start(2);
     r.mics[1].open();
     await flush();
@@ -118,7 +118,7 @@ describe("recorder page", () => {
     r.mics[0].fail(new Error("microphone busy"));
     await flush();
     r.nodes[0].feed(128);
-    r.stop();
+    r.stop(2);
 
     expect(r.sent).toEqual([
       { id: 1, samples: 0 },
@@ -130,7 +130,7 @@ describe("recorder page", () => {
     const r = loadRecorder();
     r.start(1);
     r.mics[0].open();
-    r.stop();
+    r.stop(1);
     await flush();
 
     expect(r.mics[0].stream.stopped).toBe(true);
@@ -169,7 +169,7 @@ describe("recorder page", () => {
     r.mics[0].fail(new Error("no microphone"));
     await flush();
 
-    r.stop();
+    r.stop(1);
 
     expect(r.sent).toEqual([]);
   });

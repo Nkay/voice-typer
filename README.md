@@ -162,7 +162,7 @@ confirms it and the tray icon shows the recording state. Tap the record key
 three times again to stop. One or two taps, or a longer press, do not stop it.
 A longer press during the recording is a normal dictation: its text is typed as
 usual, and the recording goes on.
-The recording is then transcribed like any other dictation, but the text goes
+The triple-tap recording is then transcribed like any other dictation, but the text goes
 to the clipboard instead of being typed, and a notification says so. Paste it
 with Ctrl+V where you want it. Hold the **summary modifier** during one of the
 three stop taps to get the summary as well. Microsoft does not type live during

@@ -161,10 +161,10 @@ describe("google transcribe", () => {
     ).rejects.toMatchObject({ code: "NETWORK" });
   });
 
-  it("throws BAD_RESPONSE when the response carries no model output", async () => {
+  it("throws EMPTY when the response carries no model output", async () => {
     const fetchImpl = async () => jsonResponse(200, { id: "x", status: "completed", steps: [] });
     await expect(transcribe(wav, { apiKey: "k", fetchImpl })).rejects.toMatchObject({
-      code: "BAD_RESPONSE",
+      code: "EMPTY",
     });
   });
 

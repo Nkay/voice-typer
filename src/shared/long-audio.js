@@ -14,7 +14,8 @@ const SLACK_SECONDS = 10;
 const SEARCH_SECONDS = 20;
 const FRAME_SECONDS = 0.2;
 
-// Each piece gets this long, and a second try.
+// Each piece gets this long, and a second try. The second try is made here,
+// so the model makes none of its own.
 const PIECE_TIMEOUT_MS = 120000;
 
 // The pieces of one model that are sent at the same time.
@@ -42,13 +43,14 @@ function splitWav(wavBytes, sampleRate = 16000, pieceSeconds = PIECE_SECONDS) {
   const bytesOf = (seconds) => Math.round(seconds * sampleRate) * 2;
   const max = bytesOf(pieceSeconds);
   const length = wavBytes.length - 44;
-  if (length <= max + bytesOf(SLACK_SECONDS)) return [wavBytes];
+  const limit = max + bytesOf(SLACK_SECONDS);
+  if (length <= limit) return [wavBytes];
 
   const view = new DataView(wavBytes.buffer, wavBytes.byteOffset + 44, length);
-  const search = Math.min(bytesOf(SEARCH_SECONDS), max / 2);
+  const search = Math.min(bytesOf(SEARCH_SECONDS), bytesOf(pieceSeconds / 2));
   const pieces = [];
   let start = 0;
-  while (length - start > max + bytesOf(SLACK_SECONDS)) {
+  while (length - start > limit) {
     const cut = quietPoint(view, start + max - search, start + max, bytesOf(FRAME_SECONDS));
     pieces.push(wavOf(wavBytes.subarray(44 + start, 44 + cut), sampleRate));
     start = cut;
@@ -62,7 +64,7 @@ function splitWav(wavBytes, sampleRate = 16000, pieceSeconds = PIECE_SECONDS) {
 // request, as before.
 async function transcribeInPieces(pieces, send, parallel = PARALLEL) {
   if (pieces.length === 1) return send(pieces[0], {});
-  const opts = { timeoutMs: PIECE_TIMEOUT_MS };
+  const opts = { timeoutMs: PIECE_TIMEOUT_MS, maxAttempts: 1 };
   const texts = new Array(pieces.length);
   let next = 0;
   let failed = false;
@@ -81,4 +83,4 @@ async function transcribeInPieces(pieces, send, parallel = PARALLEL) {
   return texts.filter(Boolean).join(" ");
 }
 
-module.exports = { splitWav, transcribeInPieces, PIECE_SECONDS, PIECE_TIMEOUT_MS };
+module.exports = { splitWav, transcribeInPieces };

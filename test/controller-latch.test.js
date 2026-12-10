@@ -29,6 +29,7 @@ function harness(overrides = {}) {
   const sessions = [];
   const openWaits = [];
   const history = [];
+  const states = [];
   // The time limits that run: { ms, fire }.
   const timers = [];
   // The capture of the triple-tap recording whose audio did not arrive yet.
@@ -45,7 +46,7 @@ function harness(overrides = {}) {
     hotkey,
     recorder,
     transcribe: async () => "text",
-    googleTranscribe: async () => "google-text",
+    googleTranscribe: overrides.googleTranscribe || (async () => "google-text"),
     microsoftTranscribe: () => new Promise(() => {}),
     summarize: async () => "summary",
     googleSummarize: async () => "google-summary",
@@ -66,7 +67,7 @@ function harness(overrides = {}) {
       type: async (t) => typed.push(t),
       typeParts: async (parts, separator) => typed.push({ parts, separator }),
     },
-    tray: { setState() {} },
+    tray: { setState: (state) => states.push(state) },
     getApiKey: () => "key",
     getGoogleApiKey: () => "google-key",
     getMicrosoftApiKey: () => "ms-key",
@@ -130,8 +131,8 @@ function harness(overrides = {}) {
     clipboard,
     sessions,
     history,
+    states,
     timers,
-    wav: (bytes, id) => wavCb(bytes, id),
     advance,
     press,
     tripleTap,
@@ -209,6 +210,8 @@ describe("Controller triple tap", () => {
     const h = harness();
     h.press(1200);
     h.fireWav(1200);
+    // The text for the clipboard does not wait for the typed one, so the
+    // typed dictation ends first only when it gets the time to.
     await flush();
     h.tripleTap();
 
@@ -485,6 +488,108 @@ describe("Controller triple tap", () => {
     expect(h.typed).toEqual(["short"]);
   });
 
+  it("shows the recording in the tray while a dictation during it is in work", async () => {
+    const h = harness({ deps: { transcribe: () => new Promise(() => {}) } });
+    h.tripleTap();
+
+    h.press(1500, { gapMs: 5000 });
+    h.fireWav(1500, h.recorder.starts.at(-1).id);
+    await flush();
+
+    expect(h.states.at(-1)).toBe("recording");
+  });
+
+  it("shows the work on the transcript of the recording in the tray, then the idle state", async () => {
+    let answer;
+    const h = harness({ deps: { transcribe: () => new Promise((resolve) => (answer = resolve)) } });
+    h.tripleTap();
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+    expect(h.states.at(-1)).toBe("processing");
+
+    answer("text");
+    await flush();
+    expect(h.states.at(-1)).toBe("active");
+  });
+
+  it("copies nothing for two taps during the recording", async () => {
+    const h = harness();
+    h.press(1200);
+    h.fireWav(1200);
+    await flush();
+    h.tripleTap();
+
+    h.press(100, { gapMs: 5000 });
+    h.press(100);
+    await h.endWaits();
+
+    expect(h.clipboard).toEqual([]);
+    expect(h.controller.isRecording()).toBe(true);
+    expect(h.controller.isHolding()).toBe(false);
+  });
+
+  it("keeps the texts of a dictation apart from those of a recording that is still in work", async () => {
+    let answerLong;
+    let requests = 0;
+    const h = harness({
+      config: { transcriptionModels: ["mistral", "google"] },
+      deps: {
+        // The first request is that of the long recording.
+        transcribe: () => (requests++ === 0 ? new Promise((resolve) => (answerLong = resolve)) : Promise.resolve("short")),
+      },
+      googleTranscribe: () => new Promise(() => {}),
+    });
+    h.tripleTap();
+    h.tripleStop();
+    h.fireWav(5800);
+    await flush();
+    h.press(1500, { gapMs: 2000 });
+    h.fireWav(1500);
+    await flush();
+    answerLong("long");
+    await flush();
+
+    // The double press copies the last dictation only.
+    h.press(100, { gapMs: 2000 });
+    h.press(100);
+    await h.endWaits();
+
+    expect(h.clipboard).toEqual(["long", "short"]);
+  });
+
+  it("keeps the text of the other pieces when Google hears nothing in one piece", async () => {
+    let piece = 0;
+    const h = harness({
+      config: { transcriptionModels: ["google"] },
+      googleTranscribe: async () => {
+        if (++piece === 2) throw Object.assign(new Error("empty"), { code: "EMPTY" });
+        return `part${piece}`;
+      },
+    });
+
+    await h.controller.retry(wavOfMs(11 * 60 * 1000), "2026-12-10_15-15-23-000");
+
+    expect(h.clipboard).toEqual(["part1 part3"]);
+  });
+
+  it("goes on with a dictation when the recording reaches one hour during it", async () => {
+    const h = harness();
+    h.tripleTap();
+    h.advance(5000);
+    h.hotkey.emit("record-start");
+    h.timers[0].fire();
+
+    expect(h.controller.isHolding()).toBe(true);
+    expect(h.recorder.stopped.at(-1)).toBe(3);
+    h.advance(1500);
+    h.hotkey.emit("record-stop", { mode: "transcript" });
+    h.fireWav(1500, 4);
+    await flush();
+
+    expect(h.typed).toEqual(["text"]);
+  });
+
   it("stops the recording after one hour and says so", async () => {
     const h = harness();
     h.tripleTap();
@@ -518,7 +623,7 @@ describe("Controller triple tap", () => {
     expect(h.recorder.stops).toBe(1);
   });
 
-  it("ends the time limit of a recording at its release", () => {
+  it("cancels the time limit when the key comes up", () => {
     const h = harness();
     h.press(1200);
     expect(h.timers).toEqual([]);
@@ -545,7 +650,7 @@ describe("Controller triple tap", () => {
     const h = harness({
       deps: {
         transcribe: async (bytes, opts) => {
-          sent.push({ seconds: (bytes.length - 44) / 32000, timeoutMs: opts.timeoutMs });
+          sent.push({ seconds: (bytes.length - 44) / 32000, timeoutMs: opts.timeoutMs, maxAttempts: opts.maxAttempts });
           return `part${sent.length}`;
         },
       },
@@ -554,7 +659,7 @@ describe("Controller triple tap", () => {
     await h.controller.retry(wavOfMs(11 * 60 * 1000), "2026-12-10_15-15-23-000");
 
     expect(sent.map((s) => s.seconds)).toEqual([299.9, 299.9, 60.2]);
-    expect(sent.every((s) => s.timeoutMs === 120000)).toBe(true);
+    expect(sent.every((s) => s.timeoutMs === 120000 && s.maxAttempts === 1)).toBe(true);
     expect(h.clipboard).toEqual(["part1 part2 part3"]);
   });
 });

@@ -106,9 +106,7 @@ function stopCapture(capture) {
 window.capture.onStart((opts) => {
   startCapture(opts).catch((err) => console.error(err));
 });
-// Without an id, every capture stops.
 window.capture.onStop((id) => {
-  for (const capture of [...captures.values()]) {
-    if (id == null || capture.id === id) stopCapture(capture);
-  }
+  const capture = captures.get(id);
+  if (capture) stopCapture(capture);
 });

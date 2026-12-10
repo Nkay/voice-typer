@@ -183,6 +183,7 @@ class Controller {
     return this.paused;
   }
 
+  // True while the record key is down or a triple-tap recording runs.
   isRecording() {
     return this.recording || Boolean(this.latch);
   }
@@ -240,9 +241,10 @@ class Controller {
 
     const models = cfg.transcriptionModels || ["mistral"];
     const captureId = ++this.captureSeq;
-    const streams = models.includes("microsoft") && this._openStream(captureId, models.length === 1, cfg);
+    const microsoft = models.includes("microsoft");
+    const streams = microsoft && this._openStream(captureId, models.length === 1, cfg);
     // During a triple-tap recording the press must still count as a stop tap.
-    if (models.includes("microsoft") && !streams && !this.latch) return;
+    if (microsoft && !streams && !this.latch) return;
 
     if (this.pendingCopy) {
       this.pendingCopy = null;
@@ -258,15 +260,14 @@ class Controller {
 
   // The capture ran for MAX_RECORDING_MS: it ends as if the user had ended it.
   _onLimit(captureId) {
-    this.limits.delete(captureId);
     if (this.latch && this.latch.captureId === captureId) {
       this.notify("VoiceTyper", "The recording stopped after one hour — its transcript goes to the clipboard");
       this._endLatch();
-    } else if (this.recording && this.currentCaptureId === captureId) {
-      this.notify("VoiceTyper", "The recording stopped after one hour");
-      this.taps = 0;
-      this._release(this.now(), "transcript");
+      return;
     }
+    this.notify("VoiceTyper", "The recording stopped after one hour");
+    this.taps = 0;
+    this._release(this.now(), "transcript");
   }
 
   // Opens the Microsoft session for this hold. Only Microsoft alone types live;
@@ -368,7 +369,8 @@ class Controller {
     // A press that interrupted the wait of a double press was no third tap.
     if (heldCopy) this._copyTranscripts();
     // A double press; the recordings of both taps are too short to count.
-    if (this.taps === 2) this._copyAfterWait();
+    // During a triple-tap recording two taps are the start of the stop.
+    if (this.taps === 2 && !this.latch) this._copyAfterWait();
   }
 
   // The capture of the press that just ended goes on without the key.
@@ -466,7 +468,8 @@ class Controller {
     }
   }
 
-  // One entry of the timing history. `at` is the moment the key came up; every
+  // One entry of the timing history. `at` is the moment the key came up, or
+  // for a retry the click in the history window; every
   // duration is in milliseconds. `models` holds one record per asked model.
   _timing(fields) {
     return {
@@ -533,7 +536,8 @@ class Controller {
     try {
       while (this.queue.length > 0) {
         const job = this.queue.shift();
-        this._setState("processing");
+        // A triple-tap recording that runs stays visible.
+        this._idle();
         job.timing.queueMs = this.now() - (job.timing.at + job.timing.audioMs);
         await this._process(job);
       }
@@ -578,9 +582,12 @@ class Controller {
   // The live text is already typed (or queued); what is left is the final
   // transcript, any text confirmed after release, and an optional summary.
   async _finishLive(bytes, rec, mode, cfg, timing) {
-    this.lastTranscripts = [];
+    // A dictation for the clipboard can start while this one runs and replace
+    // `lastTranscripts`, so the texts of this one go to its own list.
+    const transcripts = [];
+    this.lastTranscripts = transcripts;
     const pieces = splitWav(bytes, this.sampleRate);
-    const local = this._startLocal(pieces, cfg, timing, this.now(), this.dictionary.current(), this.lastTranscripts);
+    const local = this._startLocal(pieces, cfg, timing, this.now(), this.dictionary.current(), transcripts);
     const settle = this._trackModel(timing, "Microsoft (live)", this.now());
     let transcript;
     try {
@@ -605,7 +612,7 @@ class Controller {
     this._flushLive(rec, true);
     transcript = applyDictionary(transcript, this.dictionary.current());
     timing.text = transcript || null;
-    if (transcript) this.lastTranscripts.push({ label: "Microsoft", text: transcript });
+    if (transcript) transcripts.push({ label: "Microsoft", text: transcript });
     // The service streams the transcript as deltas; this only matters if it
     // ever sends the final transcript alone.
     if (!rec.typedAny && transcript) {
@@ -650,7 +657,14 @@ class Controller {
     const runs = [];
     const pieces = splitWav(bytes, this.sampleRate);
     const ask = (transcribe, opts) =>
-      transcribeInPieces(pieces, (piece, pieceOpts) => transcribe(piece, { ...opts, ...pieceOpts }));
+      transcribeInPieces(pieces, (piece, pieceOpts) =>
+        transcribe(piece, { ...opts, ...pieceOpts }).catch((err) => {
+          // Google gives an error for audio without speech. One silent piece
+          // must not lose the text of the others.
+          if (pieces.length > 1 && err && err.code === "EMPTY") return "";
+          throw err;
+        })
+      );
     const startedAt = this.now();
     const add = (label, provider, run, live = false) => {
       const primary = provider === cfg.primaryModel;
@@ -685,7 +699,7 @@ class Controller {
     if (!winner) {
       winner =
         cfg.mergeModel && runs.length > 1
-          ? await this._mergeTexts(runs, dict, cfg, timing, startedAt, mode)
+          ? await this._mergeTexts(runs, dict, cfg, timing, startedAt, mode, transcripts)
           : await this._pickWinner(runs, timing, startedAt);
     }
     // Every cloud model failed: the local text is the answer. When they only
@@ -792,7 +806,7 @@ class Controller {
   // merged text is typed while it streams in; the result then has
   // `streamed: true`, also when the merge broke off after some words. The live
   // Microsoft text is ready at the release, so it does not start the clock.
-  async _mergeTexts(runs, dict, cfg, timing, startedAt, mode) {
+  async _mergeTexts(runs, dict, cfg, timing, startedAt, mode, transcripts) {
     const arrived = [];
     const all = Promise.allSettled(runs.map((run) => run.promise.then((winner) => arrived.push(winner))));
     const timed = runs.filter((run) => !run.live);
@@ -826,7 +840,7 @@ class Controller {
       lane.discard();
       return texts.find((t) => t.model.primary) || texts[0];
     }
-    this.lastTranscripts.push({ label: "Merged", text: out.typed });
+    transcripts.push({ label: "Merged", text: out.typed });
     for (const t of texts) t.model.typed = true;
     timing.text = out.typed;
     await this._closeLane(lane, out.typed, mode, cfg, timing);
