@@ -5,8 +5,13 @@ function cell(className, text) {
   return td;
 }
 
+// The list on the screen, and the recordings that a retry works on.
+let shown = [];
+const retrying = new Set();
+
 // `list` holds one view per dictation, made by describeTiming in the main process.
 function render(list) {
+  shown = list;
   const container = document.getElementById("list");
   container.replaceChildren();
   document.getElementById("empty").hidden = list.length > 0;
@@ -41,7 +46,13 @@ function render(list) {
       const play = document.createElement("button");
       play.textContent = "Play recording";
       play.addEventListener("click", () => playRecording(view.recording));
-      entry.appendChild(play);
+      const busy = retrying.has(view.recording);
+      const retry = document.createElement("button");
+      retry.textContent = busy ? "Retrying…" : "Retry";
+      retry.disabled = busy;
+      retry.title = "Transcribe the recording again and copy the text to the clipboard";
+      retry.addEventListener("click", () => retryRecording(view.recording));
+      entry.append(play, retry);
     }
     entry.appendChild(table);
     container.appendChild(entry);
@@ -64,6 +75,20 @@ async function playRecording(name) {
   player.src = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
   player.hidden = false;
   player.play().catch(() => {});
+}
+
+// The result is a new entry at the top of the list; its text is on the clipboard.
+async function retryRecording(name) {
+  retrying.add(name);
+  render(shown);
+  let found = false;
+  try {
+    found = await window.historyAPI.retry(name);
+  } finally {
+    retrying.delete(name);
+    render(shown);
+  }
+  if (!found) alert("The recording is no longer there.");
 }
 
 window.historyAPI.onChanged(render);

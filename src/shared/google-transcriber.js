@@ -8,6 +8,7 @@ const INTERACTIONS_ENDPOINT = `${GEMINI_API_BASE}/interactions`;
 // Inline requests are capped at 20 MB total; base64 inflates by 4/3, so the raw
 // WAV ceiling is set below that to leave room for the envelope. At the app's
 // 16 kHz mono 16-bit capture (32 kB/s) this is roughly seven minutes of speech.
+// A longer recording comes here in pieces (see long-audio.js).
 const MAX_INLINE_WAV_BYTES = 14 * 1024 * 1024;
 
 async function transcribe(wavBytes, opts = {}) {
@@ -86,7 +87,7 @@ async function transcribe(wavBytes, opts = {}) {
     }
 
     const text = extractText(data);
-    if (text.length === 0) throw new GoogleError("BAD_RESPONSE", "Empty transcription from API");
+    if (text.length === 0) throw new GoogleError("EMPTY", "Empty transcription from API");
     return text;
   }
 

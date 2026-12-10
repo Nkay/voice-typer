@@ -9,8 +9,9 @@ function createRecorderBridge({ send, encodeWav, getStartOpts }) {
     start(opts = {}) {
       send("capture:start", { ...(getStartOpts ? getStartOpts() : {}), ...opts });
     },
-    stop() {
-      send("capture:stop");
+    // Stops the capture that start() got this id for.
+    stop(id) {
+      send("capture:stop", id);
     },
     onWav(cb) {
       onWavCb = cb;

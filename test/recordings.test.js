@@ -31,6 +31,17 @@ describe("recordings", () => {
     expect(fs.readdirSync(dir).sort()).toEqual([`${name}.json`, `${name}.wav`]);
   });
 
+  it("keeps the log of the dictation when the recording is transcribed again", async () => {
+    const dir = tmpDir();
+    const recordings = createRecordings({ dir });
+    const name = recordings.save(Buffer.from("RIFF"), at(1));
+    recordings.writeEntry({ recording: name, text: "first" });
+    recordings.writeEntry({ recording: name, text: "again", retry: true });
+    await recordings.idle();
+
+    expect(JSON.parse(fs.readFileSync(path.join(dir, `${name}.json`), "utf8")).text).toBe("first");
+  });
+
   it("keeps only the newest recordings, with their JSON", async () => {
     const dir = tmpDir();
     const recordings = createRecordings({ dir, limit: 2 });

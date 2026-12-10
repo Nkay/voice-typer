@@ -251,7 +251,7 @@ function boot({
       typeBlock,
       isModifierDown,
       // Holding the record key (often AltGr) while live text waits is normal.
-      isHoldActive: () => Boolean(state.controller && state.controller.isRecording()),
+      isHoldActive: () => Boolean(state.controller && state.controller.isHolding()),
     });
 
     state.tray = createTray({
@@ -311,6 +311,13 @@ function boot({
     ipcMain.handle("history:get", async () => historyRows());
     ipcMain.handle("history:clear", async () => state.history.clear());
     ipcMain.handle("history:audio", async (_e, name) => state.recordings.read(name));
+    // Resolves when the text is on the clipboard; false when the audio is gone.
+    ipcMain.handle("history:retry", async (_e, name) => {
+      const bytes = await state.recordings.read(name);
+      if (!bytes) return false;
+      await state.controller.retry(bytes, name);
+      return true;
+    });
     ipcMain.handle("history:open-folder", async () => {
       fs.mkdirSync(state.recordings.dir, { recursive: true });
       return shell ? shell.openPath(state.recordings.dir) : "";
